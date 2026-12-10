@@ -116,6 +116,7 @@ async def test_random_layers(dut):
 
     for it in range(2 if GATE_LEVEL else 300):
         await do(("clear", 2 | 8 if it % 3 == 0 else 0))
+        await do(("config", rng.randint(0, 1)))
         await do(("set_mask", rng.choice([0xF, 0xF, 0x3, 0x5, 0x0])))
         await do(("set_scale", rng.randint(0, 1), rng.randint(0, 15), [rng.randint(0, 255) for _ in range(4)]))
         # Host-streamed pass, sometimes over several weight chunks.
@@ -141,6 +142,13 @@ async def test_random_layers(dut):
         await do(("requant", 0))
         await do(("push",))
         await check_state(host, ref, f"iteration {it} chained")
+
+        # Sliding window: shift new samples into the source buffer and run again.
+        for _ in range(rng.randint(1, 3)):
+            await do(("shift_in", rng.randint(-128, 127)))
+        await do(("clear", 1))
+        await do(("run", 1))
+        await check_state(host, ref, f"iteration {it} sliding window")
 
 
 @cocotb.test()
@@ -170,6 +178,28 @@ async def test_digits_mlp(dut):
 
 
 @cocotb.test()
+async def test_fir_filter(dut):
+    """SHIFT_IN + RUN is a 4-channel 16-tap FIR filter over a sample stream."""
+    host, rng = Host(dut), random.Random(11)
+    await host.reset()
+    taps = random_weights(rng)
+    samples = [rng.randint(-128, 127) for _ in range(8 if GATE_LEVEL else 60)]
+    await host.op(("stream", [0] * 16, 1))        # start with an empty window
+    await host.op(("swap",))
+    await host.op(("load_w", taps))
+    await host.op(("set_scale", 0, 5, [32] * 4))  # scale 32 >> 5 = 1: raw sums, saturated
+    window = [0] * 16
+    for n, x in enumerate(samples):
+        window = window[1:] + [x]
+        await host.op(("shift_in", x))
+        await host.op(("clear", 1))
+        await host.op(("run", 1))
+        want = [max(-128, min(127, sum(t * s for t, s in zip(taps[ch], window)))) for ch in range(4)]
+        got = await host.read_results()
+        assert got == want, f"sample {n}: {got}, expected {want}"
+
+
+@cocotb.test()
 async def test_counters(dut):
     """The MAC-step and clock counters measure a known workload."""
     host, rng = Host(dut), random.Random(7)
@@ -189,6 +219,20 @@ async def test_counters(dut):
     assert 96 < cycles < 400, f"clock count {cycles}"
     await ClockCycles(dut.clk, 20)
     assert await host.read(model.RD_CYC0) == cycles & 0xFF, "counters must freeze after a read"
+
+    # Zero-skipping: only non-zero activations cost a MAC step; the result is unchanged.
+    acts = [0, 5, 0, 0, -3, 0, 0, 0, 127, 0, 0, 0, 0, -128, 0, 1]
+    results = []
+    for skip in (0, 1):
+        await host.op(("config", skip))
+        await host.op(("set_scale", 0, 3, [8] * 4))
+        await host.op(("clear", 1 | 4))
+        await host.op(("stream", acts, 2))
+        await host.op(("requant", 0))
+        results.append(await host.read_results())
+        macs = await host.read(model.RD_MACS0)
+        assert macs == (5 if skip else 16), f"zero_skip={skip}: {macs} MAC steps"
+    assert results[0] == results[1], "zero-skipping must not change the result"
 
 
 @cocotb.test()

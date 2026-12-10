@@ -70,6 +70,10 @@ def encode(op):
         return [(0x90, 1)]
     if name == "set_mask":
         return [(0xD0 | args[0], 1)]
+    if name == "shift_in":    # one int8 sample into the source buffer (sliding window)
+        return [(0xC0, 1), (args[0] & 0xFF, 0)]
+    if name == "config":      # bit 0: zero-skipping
+        return [(0xE0 | args[0], 1)]
     raise ValueError(name)
 
 
@@ -83,13 +87,15 @@ class TinyNPU:
         self.scale, self.shift, self.relu, self.mask = [0] * 4, 0, 0, 0xF
         self.am_valid, self.am_idx, self.am_cnt, self.am_best = False, 0, 0, 0
         self.macs = 0
+        self.zero_skip = 0
 
     # -- datapath primitives ------------------------------------------
     def _mac(self, act):
         for lane in range(4):
             self.acc[lane] = sext(self.acc[lane] + sext(act, 8) * self.w[lane][0], 20)
             self.w[lane] = self.w[lane][1:] + self.w[lane][:1]
-        self.macs = (self.macs + 1) & 0xFFFF
+        if not (self.zero_skip and act & 0xFF == 0):   # skipped steps are not counted
+            self.macs = (self.macs + 1) & 0xFFFF
 
     def _push(self, byte):
         dst = self.abuf[1 - self.src]
@@ -155,6 +161,12 @@ class TinyNPU:
             self.src ^= 1
         elif name == "set_mask":
             self.mask = args[0]
+        elif name == "shift_in":
+            src = self.abuf[self.src]
+            src.pop(0)
+            src.append(args[0] & 0xFF)
+        elif name == "config":
+            self.zero_skip = args[0] & 1
         else:
             raise ValueError(name)
 

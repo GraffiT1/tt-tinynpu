@@ -34,8 +34,15 @@ result on the demo board's 7-segment display.
   Biases are loaded into the accumulators as 16-bit values before a pass.
 - **Argmax.** A running maximum over selected results gives the index of the winning output.
   By default `uo_out` shows that index as a 7-segment digit.
-- **Performance counters.** A 24-bit clock counter and a 16-bit MAC-step counter measure how
-  busy the lanes are for a given workload.
+- **Zero-skipping.** When enabled, a MAC step whose activation is zero never enters the
+  multiplier pipeline. The result is identical, but the multipliers stay idle, which saves
+  switching energy on the sparse activations that ReLU produces. It can be switched on and off,
+  so the saving can be measured on the bench.
+- **Sliding window.** `SHIFT_IN` pushes a new sample into the source buffer and drops the oldest
+  one. Together with `RUN` this is a 4-channel, 16-tap FIR filter / 1-D convolution over a
+  sample stream.
+- **Performance counters.** A 24-bit clock counter and a 16-bit counter of executed (not skipped)
+  MAC steps measure how busy the lanes are for a given workload.
 - **Built-in self-test.** A 16-bit LFSR fills weights and activations, the engine runs and
   requantises, and a 16-bit MISR compresses accumulators and results. After 256 passes the
   signature is compared with a constant: `BIST_PASS` shows the verdict. In loop mode the test
@@ -65,7 +72,9 @@ least 3 clocks apart, so the host does not need to be synchronous to `clk`. Whil
 | SWAP | `0x90` | - | Swap source and destination buffer |
 | READ | `0xAn` | - | Select what `uo_out` shows (see below) |
 | BIST | `0xBn` | - | Run the self-test; bit 0: loop until the next command |
+| SHIFT_IN | `0xC0` | 1 byte | Push one sample into the source buffer (sliding window) |
 | SET_MASK | `0xDn` | - | Lanes that take part in the argmax |
+| CONFIG | `0xEn` | - | bit 0: enable zero-skipping |
 
 | READ index | `uo_out` |
 |------------|----------|
@@ -74,7 +83,7 @@ least 3 clocks apart, so the host does not need to be synchronous to `clk`. Whil
 | 6, 7 | Self-test signature, low and high byte |
 | 8-10 | Clock counter, low to high byte (reading freezes the counters) |
 | 11, 12 | MAC-step counter, low and high byte |
-| 13 | Status: `{bist_done, bist_pass, bist_fail, argmax_valid, src_sel, relu, 2'b0}` |
+| 13 | Status: `{bist_done, bist_pass, bist_fail, argmax_valid, src_sel, relu, zero_skip, 1'b0}` |
 | 14 | Chip ID `0x4E` |
 | 15 | Argmax index as a 7-segment digit, `-` when there is none yet (default after reset) |
 
@@ -93,7 +102,8 @@ display. The expected results for every step come from the bit-accurate Python m
 `test/model.py`; `tools/train_digits.py` retrains and requantises the network.
 
 The cocotb testbench checks the RTL (and the gate-level netlist) against the model: random
-layers through every data path, the complete digits network, the counters and the self-test.
+layers through every data path, the complete digits network, a FIR filter, zero-skipping, the
+counters and the self-test.
 
 ## External hardware
 

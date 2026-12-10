@@ -9,6 +9,8 @@
  * - two 16-byte activation buffers (ping-pong) so layers chain on-chip
  * - hardware requantisation: per-lane 8-bit scale, shared shift, round, ReLU, int8 saturation
  * - argmax unit with 7-segment output, performance counters
+ * - zero-skipping (idle multipliers on zero activations) and a shift-in mode
+ *   that turns the source buffer into a sliding window (FIR / 1-D convolution)
  * - at-speed built-in self-test (LFSR stimulus, MISR signature, pass/fail pin, loop mode)
  *
  * Host interface: a byte on ui_in is taken on every toggle of uio[0];
@@ -48,7 +50,8 @@ module tt_um_graffit1_tinynpu (
                    P_LW   = 3'd1,  // LOAD_W: 32 bytes
                    P_LB   = 3'd2,  // LOAD_BIAS: 8 bytes
                    P_ST   = 3'd3,  // STREAM: 16 bytes
-                   P_SS   = 3'd4;  // SET_SCALE: 5 bytes
+                   P_SS   = 3'd4,  // SET_SCALE: 5 bytes
+                   P_SI   = 3'd5;  // SHIFT_IN: 1 byte
 
   localparam [15:0] LFSR_SEED   = 16'hACE1;
   localparam [15:0] LFSR_POLY   = 16'hB400;
@@ -99,6 +102,7 @@ module tt_um_graffit1_tinynpu (
   reg [31:0] scale;        // 4 x 8-bit unsigned scale
   reg [3:0]  mask;         // lanes that take part in the argmax
   reg        src_sel;      // which activation buffer RUN reads
+  reg        zero_skip;    // skip MAC steps whose activation is zero
   reg        chain_rq, chain_push;
   reg [4:0]  cnt;
   reg [1:0]  rq_lane;
@@ -142,6 +146,8 @@ module tt_um_graffit1_tinynpu (
   wire load_w    = is_pay && (pay_mode == P_LW);
   wire load_b    = is_pay && (pay_mode == P_LB) && pay_idx[0];
 
+  wire shift_in  = is_pay && (pay_mode == P_SI);
+
   wire mac_run = (state == S_RUN);
   wire mac_en  = mac_bus || mac_run;
   wire b_fillw = (state == S_B_FILLW);
@@ -154,6 +160,7 @@ module tt_um_graffit1_tinynpu (
       P_LW:    pay_last = 6'd31;
       P_LB:    pay_last = 6'd7;
       P_ST:    pay_last = 6'd15;
+      P_SI:    pay_last = 6'd0;
       default: pay_last = 6'd4;
     endcase
   end
@@ -166,12 +173,16 @@ module tt_um_graffit1_tinynpu (
   wire       a_push    = push_bus || (state == S_PUSH) || b_filla;
   wire [7:0] push_byte = push_bus ? rxd : b_filla ? lfsr[7:0] : res[{cnt[1:0], 3'b000} +: 8];
 
+  // SHIFT_IN pushes a host byte into the *source* buffer: the oldest sample
+  // drops out, which makes the buffer a 16-sample sliding window.
   always @(posedge clk) begin
     if (mac_run && !src_sel) abuf0 <= {abuf0[7:0], abuf0[127:8]};
     else if (a_push && src_sel) abuf0 <= {push_byte, abuf0[127:8]};
+    else if (shift_in && !src_sel) abuf0 <= {rxd, abuf0[127:8]};
 
     if (mac_run && src_sel) abuf1 <= {abuf1[7:0], abuf1[127:8]};
     else if (a_push && !src_sel) abuf1 <= {push_byte, abuf1[127:8]};
+    else if (shift_in && src_sel) abuf1 <= {rxd, abuf1[127:8]};
   end
 
   // ------------------------------------------------------------------
@@ -188,10 +199,15 @@ module tt_um_graffit1_tinynpu (
   end
 
   // MAC pipeline: (0) latch activation and weights, (1) multiply, (2) accumulate.
+  // With zero-skipping a step whose activation is zero never enters the
+  // pipeline: its product would be zero, so the result is unchanged, but the
+  // multipliers and pipeline registers do not toggle.
+  wire mac_go = mac_en && !(zero_skip && (act == 8'd0));
+
   always @(posedge clk) begin
-    step_valid <= mac_en && !rst_c;
+    step_valid <= mac_go && !rst_c;
     prod_valid <= step_valid && !rst_c;
-    if (mac_en) act_q <= act;
+    if (mac_go) act_q <= act;
   end
 
   genvar g;
@@ -210,7 +226,7 @@ module tt_um_graffit1_tinynpu (
       always @(posedge clk) begin
         if (w_sh) wsr[g*64 +: 64] <= {w_in, wsr[g*64+4 +: 60]};
 
-        if (mac_en) w_q[g*4 +: 4] <= w_head;
+        if (mac_go) w_q[g*4 +: 4] <= w_head;
         if (step_valid) prod[g*12 +: 12] <= product;
 
         if (acc_clr) acc[g*20 +: 20] <= 20'd0;
@@ -252,6 +268,7 @@ module tt_um_graffit1_tinynpu (
       pay_idx     <= 6'd0;
       st_flags    <= 2'd0;
       src_sel     <= 1'b0;
+      zero_skip   <= 1'b0;
       chain_rq    <= 1'b0;
       chain_push  <= 1'b0;
       count_en    <= 1'b0;
@@ -321,7 +338,9 @@ module tt_um_graffit1_tinynpu (
                 state       <= S_B_FILLW;
                 cnt         <= 5'd15;
               end
+              4'hC: pay_mode <= P_SI;
               4'hD: mask <= rxd[3:0];  // SET_MASK
+              4'hE: zero_skip <= rxd[0];  // CONFIG
               default: ;
             endcase
           end else if (is_pay) begin
@@ -477,7 +496,8 @@ module tt_um_graffit1_tinynpu (
   end
 
   // ------------------------------------------------------------------
-  // Performance counters: clocks and MAC steps since CLEAR[2], frozen by READ 8..12
+  // Performance counters: clocks and executed (not skipped) MAC steps since
+  // CLEAR[2], frozen by READ 8..12
   // ------------------------------------------------------------------
   always @(posedge clk) begin
     if (cmd_clear && rxd[2]) begin
@@ -485,7 +505,7 @@ module tt_um_graffit1_tinynpu (
       macs <= 16'd0;
     end else if (count_en) begin
       cyc <= cyc + 24'd1;
-      if (mac_en) macs <= macs + 16'd1;
+      if (mac_go) macs <= macs + 16'd1;
     end
   end
 
@@ -531,7 +551,7 @@ module tt_um_graffit1_tinynpu (
       4'd10: out_reg <= cyc[23:16];
       4'd11: out_reg <= macs[7:0];
       4'd12: out_reg <= macs[15:8];
-      4'd13: out_reg <= {bist_done, bist_pass, bist_fail, am_valid, src_sel, relu, 2'b00};
+      4'd13: out_reg <= {bist_done, bist_pass, bist_fail, am_valid, src_sel, relu, zero_skip, 1'b0};
       4'd14: out_reg <= 8'h4E;  // 'N'
       default: out_reg <= {1'b0, am_valid ? seg : 7'h40};  // recognised class on the 7-segment display
     endcase
