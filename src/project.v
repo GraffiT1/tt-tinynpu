@@ -1,11 +1,23 @@
 /*
- * Copyright (c) 2024 Your Name
+ * TinyNPU - a 4-lane W4A8 neural-network inference engine for Tiny Tapeout.
+ *
+ * Copyright (c) 2026 GraffiT1
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * - 4 multiply-accumulate lanes: int8 activation x int4 weight, 20-bit accumulators
+ * - 16-tap weight store per lane (circular shift registers, weight-stationary)
+ * - two 16-byte activation buffers (ping-pong) so layers chain on-chip
+ * - hardware requantisation: per-lane 8-bit scale, shared shift, round, ReLU, int8 saturation
+ * - argmax unit with 7-segment output, performance counters
+ * - at-speed built-in self-test (LFSR stimulus, MISR signature, pass/fail pin, loop mode)
+ *
+ * Host interface: a byte on ui_in is taken on every toggle of uio[0];
+ * uio[1] marks the byte as a command. See docs/info.md for the command set.
  */
 
 `default_nettype none
 
-module tt_um_example (
+module tt_um_graffit1_tinynpu (
     input  wire [7:0] ui_in,    // Dedicated inputs
     output wire [7:0] uo_out,   // Dedicated outputs
     input  wire [7:0] uio_in,   // IOs: Input path
@@ -16,12 +28,497 @@ module tt_um_example (
     input  wire       rst_n     // reset_n - low to reset
 );
 
-  // All output pins must be assigned. If not used, assign to 0.
-  assign uo_out  = ui_in + uio_in;  // Example: ou_out is the sum of ui_in and uio_in
-  assign uio_out = 0;
-  assign uio_oe  = 0;
+  // ------------------------------------------------------------------
+  // Constants
+  // ------------------------------------------------------------------
+  localparam [3:0] S_IDLE     = 4'd0,   // waiting for bytes from the host
+                   S_RUN      = 4'd1,   // 16 MAC steps from the source buffer
+                   S_FLUSH    = 4'd2,   // last product enters the accumulators
+                   S_RQ_LOAD  = 4'd3,   // requantise: start a lane
+                   S_RQ_MUL   = 4'd4,   //   8 shift-add steps: acc * scale
+                   S_RQ_SHIFT = 4'd5,   //   arithmetic shift right, one bit per clock
+                   S_RQ_ROUND = 4'd6,   //   add the rounding bit
+                   S_RQ_WRITE = 4'd7,   //   ReLU, saturate, store, argmax
+                   S_PUSH     = 4'd8,   // push the 4 results into the destination buffer
+                   S_B_FILLW  = 4'd9,   // self-test: fill the weights from the LFSR
+                   S_B_FILLA  = 4'd10,  // self-test: fill the activations from the LFSR
+                   S_B_NEXT   = 4'd11;  // self-test: end of a pass
+
+  localparam [2:0] P_NONE = 3'd0,  // no payload expected
+                   P_LW   = 3'd1,  // LOAD_W: 32 bytes
+                   P_LB   = 3'd2,  // LOAD_BIAS: 8 bytes
+                   P_ST   = 3'd3,  // STREAM: 16 bytes
+                   P_SS   = 3'd4;  // SET_SCALE: 5 bytes
+
+  localparam [15:0] LFSR_SEED   = 16'hACE1;
+  localparam [15:0] LFSR_POLY   = 16'hB400;
+  localparam [15:0] MISR_SEED   = 16'hFFFF;
+  localparam [31:0] BIST_SCALE  = 32'hC7E39DB5;  // per-lane scales used by the self-test
+  localparam [3:0]  BIST_SHIFT  = 4'd13;
+  localparam [15:0] BIST_GOLDEN = 16'h02A4;      // signature of one 256-pass block (test/model.py)
+
+  // ------------------------------------------------------------------
+  // Reset and host-byte synchronisers
+  // ------------------------------------------------------------------
+  // rst_n goes through a two-flop synchroniser. Three further stages give
+  // three small synchronous reset trees instead of one large one; the control
+  // state machine (rst_c) is released last.
+  reg [4:0] rst_sync;
+  always @(posedge clk) rst_sync <= {rst_sync[3:0], rst_n};
+  wire rst_a = !rst_sync[2];  // self-test registers
+  wire rst_b = !rst_sync[3];  // configuration, counters of the sequencer, argmax
+  wire rst_c = !rst_sync[4];  // control state
+
+  // A byte is valid on every toggle of uio[0]. The host changes ui_in and
+  // uio[1] before the toggle, so they are stable when the edge is seen here.
+  reg [2:0] stb_sync;
+  always @(posedge clk) stb_sync <= {stb_sync[1:0], uio_in[0]};
+  wire       stb = stb_sync[2] ^ stb_sync[1];
+  wire [7:0] rxd = ui_in;
+  wire       rxc = uio_in[1];
+
+  // ------------------------------------------------------------------
+  // State
+  // ------------------------------------------------------------------
+  reg [3:0]  state;
+  reg [2:0]  pay_mode;
+  reg [5:0]  pay_idx;
+  reg [1:0]  st_flags;     // STREAM: [1] accumulate, [0] store in the destination buffer
+  reg [7:0]  hold;         // low byte of a 16-bit bias
+  reg        relu;
+  reg [3:0]  shift;
+  reg [31:0] scale;        // 4 x 8-bit unsigned scale
+  reg [3:0]  mask;         // lanes that take part in the argmax
+  reg        src_sel;      // which activation buffer RUN reads
+  reg        chain_rq, chain_push;
+  reg [4:0]  cnt;
+  reg [1:0]  rq_lane;
+  reg [27:0] rq_a;
+  reg        rq_rbit;
+  reg [31:0] res;          // 4 x int8 results
+  reg [7:0]  am_best;
+  reg [3:0]  am_idx, am_cnt;
+  reg        am_valid;
+  reg [3:0]  out_sel;
+  reg [7:0]  out_reg;
+  reg [23:0] cyc;
+  reg [15:0] macs;
+  reg        count_en;
+  reg [15:0] lfsr, misr;
+  reg        bist_active, bist_loop, bist_done, bist_pass, bist_fail;
+  reg [7:0]  pass_cnt;
+  reg        heartbeat;
+
+  // Datapath registers (no reset: always written before they are used)
+  reg [255:0] wsr;         // 4 lanes x 16 taps x 4 bits, head tap at the low end
+  reg [127:0] abuf0, abuf1;
+  reg [47:0]  prod;        // 4 x 12-bit products
+  reg         prod_valid;
+  reg [79:0]  acc;         // 4 x 20-bit accumulators
+
+  // ------------------------------------------------------------------
+  // Byte decoding
+  // ------------------------------------------------------------------
+  wire       byte_ok = stb && (state == S_IDLE);
+  wire       is_cmd  = byte_ok && rxc;
+  wire       is_pay  = byte_ok && !rxc && (pay_mode != P_NONE);
+  wire [3:0] op      = rxd[7:4];
+
+  wire cmd_clear = is_cmd && (op == 4'h1);
+  wire mac_bus   = is_pay && (pay_mode == P_ST) && st_flags[1];
+  wire push_bus  = is_pay && (pay_mode == P_ST) && st_flags[0];
+  wire load_w    = is_pay && (pay_mode == P_LW);
+  wire load_b    = is_pay && (pay_mode == P_LB) && pay_idx[0];
+
+  wire mac_run = (state == S_RUN);
+  wire mac_en  = mac_bus || mac_run;
+  wire b_fillw = (state == S_B_FILLW);
+  wire b_filla = (state == S_B_FILLA);
+  wire acc_clr = (cmd_clear && rxd[0]) || (b_filla && (cnt == 5'd0));
+
+  reg [5:0] pay_last;
+  always @(*) begin
+    case (pay_mode)
+      P_LW:    pay_last = 6'd31;
+      P_LB:    pay_last = 6'd7;
+      P_ST:    pay_last = 6'd15;
+      default: pay_last = 6'd4;
+    endcase
+  end
+
+  // ------------------------------------------------------------------
+  // Activation buffers
+  // ------------------------------------------------------------------
+  wire [7:0] src_head  = src_sel ? abuf1[7:0] : abuf0[7:0];
+  wire [7:0] act       = mac_run ? src_head : rxd;
+  wire       a_push    = push_bus || (state == S_PUSH) || b_filla;
+  wire [7:0] push_byte = push_bus ? rxd : b_filla ? lfsr[7:0] : res[{cnt[1:0], 3'b000} +: 8];
+
+  always @(posedge clk) begin
+    if (mac_run && !src_sel) abuf0 <= {abuf0[7:0], abuf0[127:8]};
+    else if (a_push && src_sel) abuf0 <= {push_byte, abuf0[127:8]};
+
+    if (mac_run && src_sel) abuf1 <= {abuf1[7:0], abuf1[127:8]};
+    else if (a_push && !src_sel) abuf1 <= {push_byte, abuf1[127:8]};
+  end
+
+  // ------------------------------------------------------------------
+  // MAC lanes
+  // ------------------------------------------------------------------
+  reg [19:0] acc_sel;  // accumulator of the lane being requantised
+  always @(*) begin
+    case (rq_lane)
+      2'd0:    acc_sel = acc[19:0];
+      2'd1:    acc_sel = acc[39:20];
+      2'd2:    acc_sel = acc[59:40];
+      default: acc_sel = acc[79:60];
+    endcase
+  end
+
+  always @(posedge clk) prod_valid <= mac_en && !rst_c;
+
+  genvar g;
+  generate
+    for (g = 0; g < 4; g = g + 1) begin : lane
+      wire [3:0] w_head = wsr[g*64 +: 4];
+      // Weight store: rotate on a MAC step, shift in on a load. A LOAD_W byte
+      // carries two nibbles: even bytes feed lanes 0 and 1, odd bytes lanes 2 and 3.
+      wire       w_sh = mac_en || b_fillw || (load_w && (pay_idx[0] == (g >= 2)));
+      wire [3:0] w_in = mac_en  ? w_head :
+                        b_fillw ? lfsr[g*4 +: 4] :
+                        (g % 2 == 1) ? rxd[7:4] : rxd[3:0];
+      wire signed [11:0] product = $signed(act) * $signed(w_head);
+      wire [11:0] prod_q = prod[g*12 +: 12];
+
+      always @(posedge clk) begin
+        if (w_sh) wsr[g*64 +: 64] <= {w_in, wsr[g*64+4 +: 60]};
+
+        // Stage 1: multiply. Stage 2: accumulate.
+        if (mac_en) prod[g*12 +: 12] <= product;
+
+        if (acc_clr) acc[g*20 +: 20] <= 20'd0;
+        else if (load_b && (pay_idx[2:1] == g)) acc[g*20 +: 20] <= {{4{rxd[7]}}, rxd, hold};
+        else if (prod_valid) acc[g*20 +: 20] <= acc[g*20 +: 20] + {{8{prod_q[11]}}, prod_q};
+      end
+    end
+  endgenerate
+
+  // ------------------------------------------------------------------
+  // Requantisation datapath (shared by the 4 lanes, one after the other)
+  // ------------------------------------------------------------------
+  wire        rq_mul   = (state == S_RQ_MUL);
+  wire        m_bit    = scale[{rq_lane, cnt[2:0]}];
+  wire [27:0] add_x    = rq_mul ? {rq_a[26:0], 1'b0} : rq_a;
+  wire [27:0] add_y    = (rq_mul && m_bit) ? {{8{acc_sel[19]}}, acc_sel} : 28'd0;
+  wire        add_c    = (state == S_RQ_ROUND) && rq_rbit;
+  wire [27:0] add_out  = add_x + add_y + {27'd0, add_c};
+
+  wire       sat_hi = !rq_a[27] && (|rq_a[26:7]);
+  wire       sat_lo = rq_a[27] && !(&rq_a[26:7]);
+  wire [7:0] sat_v  = (relu && rq_a[27]) ? 8'd0 : sat_hi ? 8'd127 : sat_lo ? 8'h80 : rq_a[7:0];
+
+  wire am_take = mask[rq_lane] && (!am_valid || ($signed(sat_v) > $signed(am_best)));
+
+  function [15:0] lfsr_step(input [15:0] x);
+    lfsr_step = {1'b0, x[15:1]} ^ (x[0] ? LFSR_POLY : 16'd0);
+  endfunction
+
+  wire [3:0] state_ret = bist_active ? S_B_NEXT : S_IDLE;
+
+  // ------------------------------------------------------------------
+  // Control
+  // ------------------------------------------------------------------
+  always @(posedge clk) begin
+    if (rst_c) begin
+      state       <= S_IDLE;
+      pay_mode    <= P_NONE;
+      pay_idx     <= 6'd0;
+      st_flags    <= 2'd0;
+      src_sel     <= 1'b0;
+      chain_rq    <= 1'b0;
+      chain_push  <= 1'b0;
+      count_en    <= 1'b0;
+      bist_active <= 1'b0;
+      bist_loop   <= 1'b0;
+      bist_done   <= 1'b0;
+      bist_pass   <= 1'b0;
+      bist_fail   <= 1'b0;
+      heartbeat   <= 1'b0;
+    end else begin
+      case (state)
+        S_IDLE: begin
+          if (is_cmd) begin
+            pay_mode <= P_NONE;
+            pay_idx  <= 6'd0;
+            case (op)
+              4'h1: begin  // CLEAR: [0] accumulators, [1] argmax, [2] counters, [3] buffer select
+                if (rxd[1]) begin
+                  am_valid <= 1'b0;
+                  am_cnt   <= 4'd0;
+                  am_idx   <= 4'd0;
+                end
+                if (rxd[2]) count_en <= 1'b1;
+                if (rxd[3]) src_sel <= 1'b0;
+              end
+              4'h2: pay_mode <= P_LW;
+              4'h3: pay_mode <= P_LB;
+              4'h4: begin
+                pay_mode <= P_ST;
+                st_flags <= rxd[1:0];
+              end
+              4'h5: begin  // RUN: [0] then requantise, [1] then push
+                state      <= S_RUN;
+                cnt        <= 5'd15;
+                chain_rq   <= rxd[0];
+                chain_push <= rxd[1];
+              end
+              4'h6: pay_mode <= P_SS;
+              4'h7: begin  // REQUANT: [0] then push
+                state      <= S_RQ_LOAD;
+                rq_lane    <= 2'd0;
+                chain_push <= rxd[0];
+              end
+              4'h8: begin  // PUSH
+                state <= S_PUSH;
+                cnt   <= 5'd0;
+              end
+              4'h9: src_sel <= ~src_sel;  // SWAP
+              4'hA: begin  // READ: select the byte shown on uo_out
+                out_sel <= rxd[3:0];
+                if (rxd[3] && (rxd[2:0] <= 3'd4)) count_en <= 1'b0;
+              end
+              4'hB: begin  // BIST: [0] loop until the next command
+                bist_active <= 1'b1;
+                bist_loop   <= rxd[0];
+                bist_done   <= 1'b0;
+                bist_pass   <= 1'b0;
+                bist_fail   <= 1'b0;
+                pass_cnt    <= 8'd0;
+                lfsr        <= LFSR_SEED;
+                misr        <= MISR_SEED;
+                scale       <= BIST_SCALE;
+                shift       <= BIST_SHIFT;
+                relu        <= 1'b0;
+                chain_rq    <= 1'b1;
+                chain_push  <= 1'b0;
+                state       <= S_B_FILLW;
+                cnt         <= 5'd15;
+              end
+              4'hD: mask <= rxd[3:0];  // SET_MASK
+              default: ;
+            endcase
+          end else if (is_pay) begin
+            pay_idx <= pay_idx + 6'd1;
+            if (pay_idx == pay_last) pay_mode <= P_NONE;
+            if (pay_mode == P_LB && !pay_idx[0]) hold <= rxd;
+            if (pay_mode == P_SS) begin
+              if (pay_idx == 6'd0) begin
+                relu  <= rxd[7];
+                shift <= rxd[3:0];
+              end else begin
+                scale[{pay_idx[1:0] - 2'd1, 3'b000} +: 8] <= rxd;
+              end
+            end
+          end
+        end
+
+        S_RUN: begin
+          cnt <= cnt - 5'd1;
+          if (cnt == 5'd0) state <= S_FLUSH;
+        end
+
+        S_FLUSH: begin
+          heartbeat <= ~heartbeat;
+          rq_lane   <= 2'd0;
+          state     <= chain_rq ? S_RQ_LOAD : state_ret;
+        end
+
+        S_RQ_LOAD: begin
+          rq_a  <= 28'd0;
+          cnt   <= 5'd7;
+          state <= S_RQ_MUL;
+          if (bist_active) misr <= lfsr_step(misr) ^ acc_sel[15:0] ^ {12'd0, acc_sel[19:16]};
+        end
+
+        S_RQ_MUL: begin
+          rq_a <= add_out;
+          if (cnt == 5'd0) begin
+            cnt     <= {1'b0, shift};
+            rq_rbit <= 1'b0;
+            state   <= S_RQ_SHIFT;
+          end else begin
+            cnt <= cnt - 5'd1;
+          end
+        end
+
+        S_RQ_SHIFT: begin
+          if (cnt == 5'd0) begin
+            state <= S_RQ_ROUND;
+          end else begin
+            rq_a    <= {rq_a[27], rq_a[27:1]};
+            rq_rbit <= rq_a[0];
+            cnt     <= cnt - 5'd1;
+          end
+        end
+
+        S_RQ_ROUND: begin
+          rq_a  <= add_out;
+          state <= S_RQ_WRITE;
+        end
+
+        S_RQ_WRITE: begin
+          res[{rq_lane, 3'b000} +: 8] <= sat_v;
+          if (mask[rq_lane]) am_cnt <= am_cnt + 4'd1;
+          if (am_take) begin
+            am_best  <= sat_v;
+            am_idx   <= am_cnt;
+            am_valid <= 1'b1;
+          end
+          if (bist_active) misr <= lfsr_step(misr) ^ {8'd0, sat_v};
+          rq_lane <= rq_lane + 2'd1;
+          cnt     <= 5'd0;
+          if (rq_lane == 2'd3) state <= chain_push ? S_PUSH : state_ret;
+          else state <= S_RQ_LOAD;
+        end
+
+        S_PUSH: begin
+          cnt <= cnt + 5'd1;
+          if (cnt == 5'd3) state <= state_ret;
+        end
+
+        S_B_FILLW: begin
+          lfsr <= lfsr_step(lfsr);
+          cnt  <= cnt - 5'd1;
+          if (cnt == 5'd0) begin
+            state <= S_B_FILLA;
+            cnt   <= 5'd15;
+          end
+        end
+
+        S_B_FILLA: begin
+          lfsr <= lfsr_step(lfsr);
+          cnt  <= cnt - 5'd1;
+          if (cnt == 5'd0) begin
+            src_sel <= ~src_sel;
+            state   <= S_RUN;
+            cnt     <= 5'd15;
+          end
+        end
+
+        S_B_NEXT: begin
+          pass_cnt <= pass_cnt + 8'd1;
+          relu     <= ~relu;
+          cnt      <= 5'd15;
+          state    <= S_B_FILLW;
+          if (pass_cnt == 8'd255) begin
+            bist_done <= 1'b1;
+            bist_pass <= (misr == BIST_GOLDEN);
+            if (misr != BIST_GOLDEN) bist_fail <= 1'b1;
+            lfsr <= LFSR_SEED;
+            misr <= MISR_SEED;
+            if (!bist_loop) begin
+              bist_active <= 1'b0;
+              state       <= S_IDLE;
+            end
+          end
+        end
+
+        default: state <= S_IDLE;
+      endcase
+
+      // Any command byte ends a running self-test.
+      if (stb && rxc && bist_active) begin
+        bist_active <= 1'b0;
+        pay_mode    <= P_NONE;
+        state       <= S_IDLE;
+      end
+    end
+
+    // Earlier reset stages (the state machine is still held in reset by rst_c).
+    if (rst_b) begin
+      relu     <= 1'b0;
+      shift    <= 4'd0;
+      mask     <= 4'hF;
+      am_idx   <= 4'd0;
+      am_cnt   <= 4'd0;
+      am_valid <= 1'b0;
+      out_sel  <= 4'd15;
+      cnt      <= 5'd0;
+      rq_lane  <= 2'd0;
+    end
+    if (rst_a) begin
+      lfsr     <= LFSR_SEED;
+      misr     <= MISR_SEED;
+      pass_cnt <= 8'd0;
+    end
+  end
+
+  // ------------------------------------------------------------------
+  // Performance counters: clocks and MAC steps since CLEAR[2], frozen by READ 8..12
+  // ------------------------------------------------------------------
+  always @(posedge clk) begin
+    if (cmd_clear && rxd[2]) begin
+      cyc  <= 24'd0;
+      macs <= 16'd0;
+    end else if (count_en) begin
+      cyc <= cyc + 24'd1;
+      if (mac_en) macs <= macs + 16'd1;
+    end
+  end
+
+  // ------------------------------------------------------------------
+  // Output byte
+  // ------------------------------------------------------------------
+  reg [6:0] seg;
+  always @(*) begin
+    case (am_idx)
+      4'h0: seg = 7'h3F;
+      4'h1: seg = 7'h06;
+      4'h2: seg = 7'h5B;
+      4'h3: seg = 7'h4F;
+      4'h4: seg = 7'h66;
+      4'h5: seg = 7'h6D;
+      4'h6: seg = 7'h7D;
+      4'h7: seg = 7'h07;
+      4'h8: seg = 7'h7F;
+      4'h9: seg = 7'h6F;
+      4'hA: seg = 7'h77;
+      4'hB: seg = 7'h7C;
+      4'hC: seg = 7'h39;
+      4'hD: seg = 7'h5E;
+      4'hE: seg = 7'h79;
+      default: seg = 7'h71;
+    endcase
+  end
+
+  wire busy = (state != S_IDLE);
+
+  always @(posedge clk) begin
+    case (out_sel)
+      4'd0:  out_reg <= res[7:0];
+      4'd1:  out_reg <= res[15:8];
+      4'd2:  out_reg <= res[23:16];
+      4'd3:  out_reg <= res[31:24];
+      4'd4:  out_reg <= {4'd0, am_idx};
+      4'd5:  out_reg <= am_best;
+      4'd6:  out_reg <= misr[7:0];
+      4'd7:  out_reg <= misr[15:8];
+      4'd8:  out_reg <= cyc[7:0];
+      4'd9:  out_reg <= cyc[15:8];
+      4'd10: out_reg <= cyc[23:16];
+      4'd11: out_reg <= macs[7:0];
+      4'd12: out_reg <= macs[15:8];
+      4'd13: out_reg <= {bist_done, bist_pass, bist_fail, am_valid, src_sel, relu, 2'b00};
+      4'd14: out_reg <= 8'h4E;  // 'N'
+      default: out_reg <= {1'b0, am_valid ? seg : 7'h40};  // recognised class on the 7-segment display
+    endcase
+  end
+
+  assign uo_out  = out_reg;
+  assign uio_out = {heartbeat, bist_pass, bist_done, busy, 4'b0000};
+  assign uio_oe  = 8'b1111_0000;
 
   // List all unused inputs to prevent warnings
-  wire _unused = &{ena, clk, rst_n, 1'b0};
+  wire _unused = &{ena, uio_in[7:2], 1'b0};
 
 endmodule

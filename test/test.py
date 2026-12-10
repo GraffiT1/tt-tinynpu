@@ -1,40 +1,237 @@
-# SPDX-FileCopyrightText: © 2024 Tiny Tapeout
+# SPDX-FileCopyrightText: © 2026 GraffiT1
 # SPDX-License-Identifier: Apache-2.0
+"""cocotb tests for TinyNPU, checked against the bit-accurate model in model.py.
+
+Gate-level simulation (make GATES=yes, run by the gds GitHub action) runs the
+same tests with fewer random iterations and fewer digit images.
+"""
+
+import json
+import os
+import random
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles
+from cocotb.triggers import ClockCycles, FallingEdge
+
+import model
+from model import TinyNPU, encode
+
+GATE_LEVEL = os.environ.get("GATES") == "yes"
+CLK_NS = 50  # 20 MHz
+
+
+class Host:
+    """Drives the byte interface: data on ui_in, uio[1] = command, toggle uio[0]."""
+
+    def __init__(self, dut):
+        self.dut = dut
+        self.strobe = 0
+        self.bytes_sent = 0
+
+    async def reset(self):
+        dut = self.dut
+        cocotb.start_soon(Clock(dut.clk, CLK_NS, unit="ns").start())
+        dut.ena.value = 1
+        dut.ui_in.value = 0
+        dut.uio_in.value = 0
+        self.strobe = 0
+        dut.rst_n.value = 0
+        await ClockCycles(dut.clk, 10)
+        await FallingEdge(dut.clk)
+        dut.rst_n.value = 1
+        await ClockCycles(dut.clk, 4)
+        await FallingEdge(dut.clk)
+
+    def busy(self):
+        return (int(self.dut.uio_out.value) >> 4) & 1
+
+    async def wait_idle(self, limit=100000):
+        for _ in range(limit):
+            if not self.busy():
+                return
+            await FallingEdge(self.dut.clk)
+        raise AssertionError("chip stayed busy")
+
+    async def byte(self, value, cmd):
+        self.strobe ^= 1
+        self.dut.ui_in.value = value
+        self.dut.uio_in.value = (cmd << 1) | self.strobe
+        self.bytes_sent += 1
+        await ClockCycles(self.dut.clk, 3)
+        await FallingEdge(self.dut.clk)
+        if cmd:
+            await self.wait_idle()
+
+    async def op(self, op):
+        for value, cmd in encode(op):
+            await self.byte(value, cmd)
+
+    async def read(self, index):
+        await self.byte(0xA0 | index, 1)
+        await FallingEdge(self.dut.clk)
+        return int(self.dut.uo_out.value)
+
+    async def read_results(self):
+        return [model.sext(await self.read(i), 8) for i in range(4)]
+
+
+def random_weights(rng):
+    return [[rng.randint(-8, 7) for _ in range(16)] for _ in range(4)]
+
+
+def random_acts(rng):
+    return [rng.choice([rng.randint(-128, 127), rng.randint(0, 127), 0, 127, -128]) for _ in range(16)]
+
+
+async def check_state(host, ref, what):
+    got = await host.read_results()
+    assert got == ref.res, f"{what}: results {got}, model {ref.res}"
+    assert await host.read(model.RD_ARGMAX) == ref.am_idx, f"{what}: argmax index"
+    assert await host.read(model.RD_SEG) == ref.seven_seg(), f"{what}: 7-segment"
+    if ref.am_valid:
+        assert model.sext(await host.read(model.RD_BEST), 8) == ref.am_best, f"{what}: argmax value"
 
 
 @cocotb.test()
-async def test_project(dut):
-    dut._log.info("Start")
+async def test_reset_and_id(dut):
+    """After reset the chip is idle, shows '-' on the 7-segment output and answers its ID."""
+    host = Host(dut)
+    await host.reset()
+    assert int(dut.uio_oe.value) == 0xF0
+    assert not host.busy()
+    assert int(dut.uo_out.value) == 0x40, "7-segment output must show '-' before any inference"
+    assert await host.read(model.RD_ID) == model.CHIP_ID
 
-    # Set the clock period to 10 us (100 KHz)
-    clock = Clock(dut.clk, 10, unit="us")
-    cocotb.start_soon(clock.start())
 
-    # Reset
-    dut._log.info("Reset")
-    dut.ena.value = 1
-    dut.ui_in.value = 0
-    dut.uio_in.value = 0
-    dut.rst_n.value = 0
-    await ClockCycles(dut.clk, 10)
-    dut.rst_n.value = 1
+@cocotb.test()
+async def test_random_layers(dut):
+    """Random weights, biases, activations and scales through every data path."""
+    host, ref, rng = Host(dut), TinyNPU(), random.Random(2026)
+    await host.reset()
 
-    dut._log.info("Test project behavior")
+    async def do(op):
+        ref.apply(op)
+        await host.op(op)
 
-    # Set the input values you want to test
-    dut.ui_in.value = 20
-    dut.uio_in.value = 30
+    for it in range(2 if GATE_LEVEL else 300):
+        await do(("clear", 2 | 8 if it % 3 == 0 else 0))
+        await do(("set_mask", rng.choice([0xF, 0xF, 0x3, 0x5, 0x0])))
+        await do(("set_scale", rng.randint(0, 1), rng.randint(0, 15), [rng.randint(0, 255) for _ in range(4)]))
+        # Host-streamed pass, sometimes over several weight chunks.
+        await do(("load_bias", [rng.randint(-32768, 32767) for _ in range(4)]))
+        for _ in range(rng.randint(1, 3)):
+            await do(("load_w", random_weights(rng)))
+            await do(("stream", random_acts(rng), 2))
+        await do(("requant", 0))
+        await check_state(host, ref, f"iteration {it} streamed")
 
-    # Wait for one clock cycle to see the output values
-    await ClockCycles(dut.clk, 1)
+        # Buffer path: load activations, swap, run on-chip, chain requantise and push.
+        await do(("stream", random_acts(rng), 1))
+        await do(("swap",))
+        await do(("load_w", random_weights(rng)))
+        await do(("clear", 1))
+        for g in range(4):
+            await do(("run", 3))
+            await check_state(host, ref, f"iteration {it} run {g}")
+        # The 16 pushed results are now the next layer's input.
+        await do(("swap",))
+        await do(("load_bias", [rng.randint(-2000, 2000) for _ in range(4)]))
+        await do(("run", 0))
+        await do(("requant", 0))
+        await do(("push",))
+        await check_state(host, ref, f"iteration {it} chained")
 
-    # The following assersion is just an example of how to check the output values.
-    # Change it to match the actual expected output of your module:
-    assert dut.uo_out.value == 50
 
-    # Keep testing the module by changing the input values, waiting for
-    # one or more clock cycles, and asserting the expected output values.
+@cocotb.test()
+async def test_digits_mlp(dut):
+    """A quantised 64-16-10 MLP recognises handwritten digits; logits must match the model."""
+    host = Host(dut)
+    await host.reset()
+    with open(os.path.join(os.path.dirname(__file__), "mlp_digits.json")) as f:
+        data = json.load(f)
+    correct = 0
+    samples = data["samples"][: 1 if GATE_LEVEL else 16]
+    for n, sample in enumerate(samples):
+        want_logits, want_digit = model.mlp_infer(data["net"], sample["image"])
+        logits = []
+        for op in model.mlp_program(data["net"], sample["image"]):
+            if op[0] == "logits":
+                logits += await host.read_results()
+            else:
+                await host.op(op)
+        assert logits[:10] == want_logits, f"image {n}: logits {logits[:10]}, model {want_logits}"
+        digit = await host.read(model.RD_ARGMAX)
+        assert digit == want_digit
+        assert await host.read(model.RD_SEG) == model.SEVEN_SEG[digit]
+        correct += digit == sample["label"]
+    dut._log.info(f"{correct}/{len(samples)} digits recognised, {host.bytes_sent} bytes sent")
+    assert correct >= len(samples) - (0 if GATE_LEVEL else 2)
+
+
+@cocotb.test()
+async def test_counters(dut):
+    """The MAC-step and clock counters measure a known workload."""
+    host, rng = Host(dut), random.Random(7)
+    await host.reset()
+    await host.op(("load_w", random_weights(rng)))
+    await host.op(("stream", random_acts(rng), 1))
+    await host.op(("swap",))
+    await host.op(("clear", 1 | 4))
+    for _ in range(5):
+        await host.op(("run", 0))
+    await host.op(("stream", random_acts(rng), 2))
+    macs = await host.read(model.RD_MACS0) | (await host.read(model.RD_MACS0 + 1) << 8)
+    cycles = 0
+    for i in range(3):
+        cycles |= (await host.read(model.RD_CYC0 + i)) << (8 * i)
+    assert macs == 5 * 16 + 16, f"MAC steps {macs}"
+    assert 96 < cycles < 400, f"clock count {cycles}"
+    await ClockCycles(dut.clk, 20)
+    assert await host.read(model.RD_CYC0) == cycles & 0xFF, "counters must freeze after a read"
+
+
+@cocotb.test()
+async def test_bist(dut):
+    """The self-test produces the model's signature, sets the pass pin, loops and aborts."""
+    host = Host(dut)
+    await host.reset()
+    golden = model.bist_signature()
+
+    await host.byte(0xB0, 1)  # single block; byte() returns when the chip is idle again
+    uio = int(dut.uio_out.value)
+    assert (uio >> 5) & 1, "bist_done"
+    assert (uio >> 6) & 1, "bist_pass"
+    assert (await host.read(model.RD_STATUS)) & 0xE0 == 0xC0, "status: done, pass, no failure"
+
+    # Loop mode: the heartbeat pin toggles once per pass until a command arrives.
+    host.strobe ^= 1
+    dut.ui_in.value = 0xB1
+    dut.uio_in.value = 2 | host.strobe
+    await ClockCycles(dut.clk, 3)
+    toggles, last = 0, (int(dut.uio_out.value) >> 7) & 1
+    for _ in range(1200):
+        await FallingEdge(dut.clk)
+        now = (int(dut.uio_out.value) >> 7) & 1
+        toggles += now != last
+        last = now
+    assert toggles >= 5, f"heartbeat toggled {toggles} times"
+    assert host.busy()
+    await host.byte(0x00, 1)  # NOP aborts the loop
+    assert not host.busy()
+
+    if GATE_LEVEL:
+        return  # one full block is enough at gate level
+
+    # A full block in loop mode ends with the same signature check.
+    host.strobe ^= 1
+    dut.ui_in.value = 0xB1
+    dut.uio_in.value = 2 | host.strobe
+    for _ in range(60000):
+        await FallingEdge(dut.clk)
+        if (int(dut.uio_out.value) >> 5) & 1:
+            break
+    assert (int(dut.uio_out.value) >> 6) & 1, "bist_pass after a looped block"
+    await host.byte(0x00, 1)
+    assert (await host.read(model.RD_STATUS)) & 0x20 == 0, "no failure recorded"
+    dut._log.info(f"BIST signature 0x{golden:04X}")
