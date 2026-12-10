@@ -103,6 +103,7 @@ module tt_um_graffit1_tinynpu (
   reg [3:0]  mask;         // lanes that take part in the argmax
   reg        src_sel;      // which activation buffer RUN reads
   reg        zero_skip;    // skip MAC steps whose activation is zero
+  reg        run_q;
   reg        chain_rq, chain_push;
   reg [4:0]  cnt;
   reg [1:0]  rq_lane;
@@ -148,7 +149,7 @@ module tt_um_graffit1_tinynpu (
 
   wire shift_in  = is_pay && (pay_mode == P_SI);
 
-  wire mac_run = (state == S_RUN);
+  wire mac_run = run_q;  // registered copy of (state == S_RUN): it has a large fan-out
   wire mac_en  = mac_bus || mac_run;
   wire b_fillw = (state == S_B_FILLW);
   wire b_filla = (state == S_B_FILLA);
@@ -199,15 +200,15 @@ module tt_um_graffit1_tinynpu (
   end
 
   // MAC pipeline: (0) latch activation and weights, (1) multiply, (2) accumulate.
-  // With zero-skipping a step whose activation is zero never enters the
-  // pipeline: its product would be zero, so the result is unchanged, but the
-  // multipliers and pipeline registers do not toggle.
-  wire mac_go = mac_en && !(zero_skip && (act == 8'd0));
+  // With zero-skipping a step whose (latched) activation is zero stops after
+  // stage 0: its product would be zero, so the result is unchanged, but the
+  // product registers and the accumulator adders do not toggle.
+  wire step_go = step_valid && !(zero_skip && (act_q == 8'd0));
 
   always @(posedge clk) begin
-    step_valid <= mac_go && !rst_c;
-    prod_valid <= step_valid && !rst_c;
-    if (mac_go) act_q <= act;
+    step_valid <= mac_en && !rst_c;
+    prod_valid <= step_go && !rst_c;
+    if (mac_en) act_q <= act;
   end
 
   genvar g;
@@ -226,8 +227,8 @@ module tt_um_graffit1_tinynpu (
       always @(posedge clk) begin
         if (w_sh) wsr[g*64 +: 64] <= {w_in, wsr[g*64+4 +: 60]};
 
-        if (mac_go) w_q[g*4 +: 4] <= w_head;
-        if (step_valid) prod[g*12 +: 12] <= product;
+        if (mac_en) w_q[g*4 +: 4] <= w_head;
+        if (step_go) prod[g*12 +: 12] <= product;
 
         if (acc_clr) acc[g*20 +: 20] <= 20'd0;
         else if (load_b && (pay_idx[2:1] == g)) acc[g*20 +: 20] <= {{4{rxd[7]}}, rxd, hold};
@@ -269,6 +270,7 @@ module tt_um_graffit1_tinynpu (
       st_flags    <= 2'd0;
       src_sel     <= 1'b0;
       zero_skip   <= 1'b0;
+      run_q       <= 1'b0;
       chain_rq    <= 1'b0;
       chain_push  <= 1'b0;
       count_en    <= 1'b0;
@@ -302,6 +304,7 @@ module tt_um_graffit1_tinynpu (
               end
               4'h5: begin  // RUN: [0] then requantise, [1] then push
                 state      <= S_RUN;
+                run_q      <= 1'b1;
                 cnt        <= 5'd15;
                 chain_rq   <= rxd[0];
                 chain_push <= rxd[1];
@@ -362,6 +365,7 @@ module tt_um_graffit1_tinynpu (
           cnt <= cnt - 5'd1;
           if (cnt == 5'd0) begin
             state <= S_FLUSH;
+            run_q <= 1'b0;
             cnt   <= 5'd1;
           end
         end
@@ -443,6 +447,7 @@ module tt_um_graffit1_tinynpu (
           if (cnt == 5'd0) begin
             src_sel <= ~src_sel;
             state   <= S_RUN;
+            run_q   <= 1'b1;
             cnt     <= 5'd15;
           end
         end
@@ -473,6 +478,7 @@ module tt_um_graffit1_tinynpu (
         bist_active <= 1'b0;
         pay_mode    <= P_NONE;
         state       <= S_IDLE;
+        run_q       <= 1'b0;
       end
     end
 
@@ -505,7 +511,7 @@ module tt_um_graffit1_tinynpu (
       macs <= 16'd0;
     end else if (count_en) begin
       cyc <= cyc + 24'd1;
-      if (mac_go) macs <= macs + 16'd1;
+      if (step_go) macs <= macs + 16'd1;
     end
   end
 

@@ -34,9 +34,9 @@ result on the demo board's 7-segment display.
   Biases are loaded into the accumulators as 16-bit values before a pass.
 - **Argmax.** A running maximum over selected results gives the index of the winning output.
   By default `uo_out` shows that index as a 7-segment digit.
-- **Zero-skipping.** When enabled, a MAC step whose activation is zero never enters the
-  multiplier pipeline. The result is identical, but the multipliers stay idle, which saves
-  switching energy on the sparse activations that ReLU produces. It can be switched on and off,
+- **Zero-skipping.** When enabled, a MAC step whose activation is zero stops after the first
+  pipeline stage. The result is identical, but the product registers and accumulator adders stay
+  idle, which saves switching energy on the sparse activations that ReLU produces. It can be switched on and off,
   so the saving can be measured on the bench.
 - **Sliding window.** `SHIFT_IN` pushes a new sample into the source buffer and drops the oldest
   one. Together with `RUN` this is a 4-channel, 16-tap FIR filter / 1-D convolution over a
