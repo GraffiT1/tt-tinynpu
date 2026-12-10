@@ -33,7 +33,7 @@ module tt_um_graffit1_tinynpu (
   // ------------------------------------------------------------------
   localparam [3:0] S_IDLE     = 4'd0,   // waiting for bytes from the host
                    S_RUN      = 4'd1,   // 16 MAC steps from the source buffer
-                   S_FLUSH    = 4'd2,   // last product enters the accumulators
+                   S_FLUSH    = 4'd2,   // last products enter the accumulators
                    S_RQ_LOAD  = 4'd3,   // requantise: start a lane
                    S_RQ_MUL   = 4'd4,   //   8 shift-add steps: acc * scale
                    S_RQ_SHIFT = 4'd5,   //   arithmetic shift right, one bit per clock
@@ -74,8 +74,17 @@ module tt_um_graffit1_tinynpu (
   reg [2:0] stb_sync;
   always @(posedge clk) stb_sync <= {stb_sync[1:0], uio_in[0]};
   wire       stb = stb_sync[2] ^ stb_sync[1];
-  wire [7:0] rxd = ui_in;
-  wire       rxc = uio_in[1];
+
+  // The byte and its command flag are captured one clock before `stb`, so
+  // everything downstream starts from registers instead of the input pins.
+  reg [7:0] rxd;
+  reg       rxc;
+  always @(posedge clk) begin
+    if (stb_sync[1] ^ stb_sync[0]) begin
+      rxd <= ui_in;
+      rxc <= uio_in[1];
+    end
+  end
 
   // ------------------------------------------------------------------
   // State
@@ -112,6 +121,9 @@ module tt_um_graffit1_tinynpu (
   // Datapath registers (no reset: always written before they are used)
   reg [255:0] wsr;         // 4 lanes x 16 taps x 4 bits, head tap at the low end
   reg [127:0] abuf0, abuf1;
+  reg [7:0]   act_q;       // activation and weights of the MAC step in flight
+  reg [15:0]  w_q;
+  reg         step_valid;
   reg [47:0]  prod;        // 4 x 12-bit products
   reg         prod_valid;
   reg [79:0]  acc;         // 4 x 20-bit accumulators
@@ -175,7 +187,12 @@ module tt_um_graffit1_tinynpu (
     endcase
   end
 
-  always @(posedge clk) prod_valid <= mac_en && !rst_c;
+  // MAC pipeline: (0) latch activation and weights, (1) multiply, (2) accumulate.
+  always @(posedge clk) begin
+    step_valid <= mac_en && !rst_c;
+    prod_valid <= step_valid && !rst_c;
+    if (mac_en) act_q <= act;
+  end
 
   genvar g;
   generate
@@ -187,14 +204,14 @@ module tt_um_graffit1_tinynpu (
       wire [3:0] w_in = mac_en  ? w_head :
                         b_fillw ? lfsr[g*4 +: 4] :
                         (g % 2 == 1) ? rxd[7:4] : rxd[3:0];
-      wire signed [11:0] product = $signed(act) * $signed(w_head);
+      wire signed [11:0] product = $signed(act_q) * $signed(w_q[g*4 +: 4]);
       wire [11:0] prod_q = prod[g*12 +: 12];
 
       always @(posedge clk) begin
         if (w_sh) wsr[g*64 +: 64] <= {w_in, wsr[g*64+4 +: 60]};
 
-        // Stage 1: multiply. Stage 2: accumulate.
-        if (mac_en) prod[g*12 +: 12] <= product;
+        if (mac_en) w_q[g*4 +: 4] <= w_head;
+        if (step_valid) prod[g*12 +: 12] <= product;
 
         if (acc_clr) acc[g*20 +: 20] <= 20'd0;
         else if (load_b && (pay_idx[2:1] == g)) acc[g*20 +: 20] <= {{4{rxd[7]}}, rxd, hold};
@@ -324,13 +341,19 @@ module tt_um_graffit1_tinynpu (
 
         S_RUN: begin
           cnt <= cnt - 5'd1;
-          if (cnt == 5'd0) state <= S_FLUSH;
+          if (cnt == 5'd0) begin
+            state <= S_FLUSH;
+            cnt   <= 5'd1;
+          end
         end
 
-        S_FLUSH: begin
-          heartbeat <= ~heartbeat;
-          rq_lane   <= 2'd0;
-          state     <= chain_rq ? S_RQ_LOAD : state_ret;
+        S_FLUSH: begin  // two clocks: the last step leaves the MAC pipeline
+          cnt     <= cnt - 5'd1;
+          rq_lane <= 2'd0;
+          if (cnt == 5'd0) begin
+            heartbeat <= ~heartbeat;
+            state     <= chain_rq ? S_RQ_LOAD : state_ret;
+          end
         end
 
         S_RQ_LOAD: begin

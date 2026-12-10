@@ -20,6 +20,9 @@
   "//": "TinyNPU is signed off at 20 MHz (50 ns) across all corners; the self-test measures the real limit.",
   "CLOCK_PERIOD": 50,
 
+  "//": "Keep the slow delay cells out of the fan-out trees (they cost several ns each at the slow corner).",
+  "EXTRA_EXCLUDED_CELLS": ["gf180mcu_fd_sc_mcu7t5v0__dly*"],
+
   "//": "Hold slack margin - Increase them in case you are getting hold violations.",
   "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,
   "GRT_RESIZER_HOLD_SLACK_MARGIN": 0.05,

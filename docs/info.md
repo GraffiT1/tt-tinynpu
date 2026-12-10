@@ -19,7 +19,7 @@ result on the demo board's 7-segment display.
 ### Datapath
 
 - **4 MAC lanes.** Each lane multiplies one int8 activation by one int4 weight per clock and adds
-  the product to a 20-bit accumulator (two pipeline stages). The four lanes compute four output
+  the product to a 20-bit accumulator (three pipeline stages). The four lanes compute four output
   neurons in parallel, i.e. 4 MACs per clock.
 - **Weight store.** Each lane holds 16 weights in a circular shift register. Every MAC step
   rotates it by one tap, so after a 16-step pass the weights are back in place and can be reused
@@ -83,7 +83,7 @@ least 3 clocks apart, so the host does not need to be synchronous to `clk`. Whil
 **Without a host program.** Reset the chip: the 7-segment display shows `-`. Put `0xB1` on the
 input switches, set `uio[1]` high and toggle `uio[0]` once. The self-test now loops:
 `BIST_DONE` (`uio[5]`) and `BIST_PASS` (`uio[6]`) go high after 256 passes (about 38,000 clocks)
-and `HEARTBEAT` (`uio[7]`) toggles every 150 clocks. Raising the clock frequency until
+and `HEARTBEAT` (`uio[7]`) toggles about every 150 clocks. Raising the clock frequency until
 `BIST_PASS` drops gives the maximum frequency of that chip.
 
 **With the RP2040 on the demo board.** `tools/tinynpu_host.py` contains a small MicroPython
