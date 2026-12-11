@@ -35,6 +35,8 @@ result on the demo board's 7-segment display. The 8x8 image is sent once and sta
 - **Requantisation.** For each lane: `y = sat8(relu((acc * scale + round) >> shift))` with an
   8-bit unsigned scale per lane (per-channel scaling), a shared 4-bit shift, round-half-up,
   optional ReLU and saturation to int8. One shared shift-add unit serves the four lanes in turn.
+  The multiply takes two scale bits per clock and the shift is a barrel shifter, so a lane takes
+  8 clocks whatever the shift.
   Biases are loaded into the accumulators as 16-bit values before a pass.
 - **Argmax.** A running maximum over selected results gives the index of the winning output.
   By default `uo_out` shows that index as a 7-segment digit.
@@ -97,8 +99,8 @@ least 3 clocks apart, so the host does not need to be synchronous to `clk`. Whil
 
 **Without a host program.** Reset the chip: the 7-segment display shows `-`. Put `0xB1` on the
 input switches, set `uio[1]` high and toggle `uio[0]` once. The self-test now loops:
-`BIST_DONE` (`uio[5]`) and `BIST_PASS` (`uio[6]`) go high after 256 passes (about 38,000 clocks)
-and `HEARTBEAT` (`uio[7]`) toggles about every 150 clocks. Raising the clock frequency until
+`BIST_DONE` (`uio[5]`) and `BIST_PASS` (`uio[6]`) go high after 256 passes (about 21,000 clocks)
+and `HEARTBEAT` (`uio[7]`) toggles about every 83 clocks. Raising the clock frequency until
 `BIST_PASS` drops gives the maximum frequency of that chip.
 
 **With the RP2040 on the demo board.** `tools/tinynpu_host.py` contains a small MicroPython
