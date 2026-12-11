@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 GraffiT1
 # SPDX-License-Identifier: Apache-2.0
-"""Train a 64-16-10 MLP on the scikit-learn 8x8 digits and quantise it for TinyNPU.
+"""Train a 64-32-10 MLP on the scikit-learn 8x8 digits and quantise it for TinyNPU.
 
 Weights become int4 with one scale per output neuron, activations int8.
 Writes test/mlp_digits.json (network, a few test images and the measured accuracy).
@@ -19,6 +19,7 @@ from sklearn.model_selection import train_test_split
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "test"))
 from model import mlp_infer  # noqa: E402
 
+HIDDEN = int(os.environ.get("HIDDEN", "32"))   # 16 or 32 neurons in the hidden layer
 rng = np.random.default_rng(1)
 digits = load_digits()
 X = (digits.data * 7).astype(np.int64)          # 0..112, fits int8
@@ -34,8 +35,8 @@ def fake_quant(w):
 
 
 # --- quantisation-aware training (straight-through estimator), plain numpy ---
-W1 = rng.normal(0, 0.3, (16, 64)); b1 = np.zeros(16)
-W2 = rng.normal(0, 0.3, (10, 16)); b2 = np.zeros(10)
+W1 = rng.normal(0, 0.3, (HIDDEN, 64)); b1 = np.zeros(HIDDEN)
+W2 = rng.normal(0, 0.3, (10, HIDDEN)); b2 = np.zeros(10)
 params = [W1, b1, W2, b2]
 mom = [np.zeros_like(p) for p in params]
 vel = [np.zeros_like(p) for p in params]
@@ -83,7 +84,7 @@ def layer(wq, s, bias, s_in, s_out, groups):
 
 
 net = {
-    "layer1": layer(W1q, s1, b1, SX, SH, [range(4 * g, 4 * g + 4) for g in range(4)]),
+    "layer1": layer(W1q, s1, b1, SX, SH, [range(4 * g, 4 * g + 4) for g in range(HIDDEN // 4)]),
     "layer2": layer(W2q, s2, b2, SH, SO, [range(0, 4), range(4, 8), range(8, 10)]),
 }
 
@@ -94,6 +95,7 @@ print(f"float accuracy {float_acc:.4f}, TinyNPU int4/int8 accuracy {accuracy:.4f
 
 out = {
     "net": net,
+    "float_accuracy": float_acc,
     "test_accuracy": accuracy,
     "test_images": len(yte),
     "samples": [{"image": [int(v) for v in Xte[i]], "label": int(yte[i])} for i in range(16)],

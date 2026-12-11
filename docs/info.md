@@ -12,9 +12,9 @@ You can also include images in this folder and reference them in the markdown. E
 TinyNPU is a small neural-network inference engine. It runs fully connected layers with
 **int8 activations and int4 weights (W4A8)**, does the quantisation arithmetic in hardware and can
 chain layers on-chip, so a whole small network runs with the host only supplying weights and the
-input vector. The test suite runs a 64-16-10 network that recognises handwritten digits
-(95.3 % on 450 held-out 8x8 digit images, measured with the bit-accurate model) and shows the
-result on the demo board's 7-segment display.
+input vector. The test suite runs a 64-32-10 network that recognises handwritten digits
+(97.1 % on 450 held-out 8x8 digit images, measured with the bit-accurate model) and shows the
+result on the demo board's 7-segment display. The 8x8 image is sent once and stays on the chip.
 
 ### Datapath
 
@@ -25,9 +25,13 @@ result on the demo board's 7-segment display.
   rotates it by one tap, so after a 16-step pass the weights are back in place and can be reused
   for the next input vector (weight-stationary). Layers wider than 16 inputs are processed in
   chunks of 16: the accumulators simply keep their value between chunks.
-- **Two 16-byte activation buffers (ping-pong).** `RUN` takes its 16 activations from the source
-  buffer at one per clock, without the host. Results can be pushed into the other buffer and the
-  two swapped, so the outputs of one layer become the inputs of the next on-chip.
+- **Two activation buffers (ping-pong).** Buffer A holds 16, 32 or 64 bytes (a whole 8x8 image),
+  buffer B holds 16 or 32 bytes (a hidden layer of up to 32 neurons); `CONFIG` sets the lengths.
+  Each buffer is a ring: `RUN` takes 16 activations from the source buffer at one per clock,
+  without the host, and rotates the ring by 16 bytes. A 64-byte input is therefore consumed in
+  four `RUN`s, one per weight chunk, and is then back at its start for the next group of neurons.
+  Results can be pushed into the other buffer and the two swapped, so the outputs of one layer
+  become the inputs of the next on-chip.
 - **Requantisation.** For each lane: `y = sat8(relu((acc * scale + round) >> shift))` with an
   8-bit unsigned scale per lane (per-channel scaling), a shared 4-bit shift, round-half-up,
   optional ReLU and saturation to int8. One shared shift-add unit serves the four lanes in turn.
@@ -39,15 +43,17 @@ result on the demo board's 7-segment display.
   idle, which saves switching energy on the sparse activations that ReLU produces. It can be switched on and off,
   so the saving can be measured on the bench.
 - **Sliding window.** `SHIFT_IN` pushes a new sample into the source buffer and drops the oldest
-  one. Together with `RUN` this is a 4-channel, 16-tap FIR filter / 1-D convolution over a
-  sample stream.
+  one. Together with `RUN` (and 16-byte buffers) this is a 4-channel, 16-tap FIR filter / 1-D
+  convolution over a sample stream.
 - **Performance counters.** A 24-bit clock counter and a 16-bit counter of executed (not skipped)
   MAC steps measure how busy the lanes are for a given workload.
 - **Built-in self-test.** A 16-bit LFSR fills weights and activations, the engine runs and
   requantises, and a 16-bit MISR compresses accumulators and results. After 256 passes the
   signature is compared with a constant: `BIST_PASS` shows the verdict. In loop mode the test
   repeats until the next command and `HEARTBEAT` toggles once per pass, which gives a steady
-  workload for measuring maximum clock frequency and supply current (energy per MAC).
+  workload for measuring maximum clock frequency and supply current (energy per MAC). The
+  self-test sets both buffers to 16 bytes; it exercises the lanes, the weight store, the
+  requantiser and the low 16 bytes of each buffer.
 
 `rst_n` and the strobe are synchronised to `clk`; all other state is fully synchronous.
 
@@ -61,7 +67,7 @@ least 3 clocks apart, so the host does not need to be synchronous to `clk`. Whil
 | Command | Byte | Payload | Effect |
 |---------|------|---------|--------|
 | NOP | `0x00` | - | Nothing; also ends a looping self-test |
-| CLEAR | `0x1n` | - | bit 0: clear accumulators, bit 1: reset argmax, bit 2: clear and start counters, bit 3: select buffer 0 as source |
+| CLEAR | `0x1n` | - | bit 0: clear accumulators, bit 1: reset argmax, bit 2: clear and start counters, bit 3: select buffer A as source |
 | LOAD_W | `0x20` | 32 bytes | For tap 0..15: `{w1, w0}` then `{w3, w2}` (int4 each) |
 | LOAD_BIAS | `0x30` | 8 bytes | Lane 0..3: int16 bias, low byte first, into the accumulators |
 | STREAM | `0x4n` | 16 bytes | Activations from the host; bit 1: MAC step per byte, bit 0: store in the destination buffer |
@@ -74,7 +80,7 @@ least 3 clocks apart, so the host does not need to be synchronous to `clk`. Whil
 | BIST | `0xBn` | - | Run the self-test; bit 0: loop until the next command |
 | SHIFT_IN | `0xC0` | 1 byte | Push one sample into the source buffer (sliding window) |
 | SET_MASK | `0xDn` | - | Lanes that take part in the argmax |
-| CONFIG | `0xEn` | - | bit 0: enable zero-skipping |
+| CONFIG | `0xEn` | - | bit 0: enable zero-skipping, bit 1: buffer B is 32 bytes (else 16), bits 3:2: buffer A is 16 / 32 / 64 bytes (0 / 1 / 2). After reset: `0xE0` |
 
 | READ index | `uo_out` |
 |------------|----------|
@@ -83,8 +89,8 @@ least 3 clocks apart, so the host does not need to be synchronous to `clk`. Whil
 | 6, 7 | Self-test signature, low and high byte |
 | 8-10 | Clock counter, low to high byte (reading freezes the counters) |
 | 11, 12 | MAC-step counter, low and high byte |
-| 13 | Status: `{bist_done, bist_pass, bist_fail, argmax_valid, src_sel, relu, zero_skip, 1'b0}` |
-| 14 | Chip ID `0x4E` |
+| 13 | Status: `{bist_done, bist_pass, bist_fail, argmax_valid, src_sel, relu, zero_skip, len_b}` |
+| 14 | Chip ID `0x4F` |
 | 15 | Argmax index as a 7-segment digit, `-` when there is none yet (default after reset) |
 
 ## How to test
@@ -102,8 +108,8 @@ display. The expected results for every step come from the bit-accurate Python m
 `test/model.py`; `tools/train_digits.py` retrains and requantises the network.
 
 The cocotb testbench checks the RTL (and the gate-level netlist) against the model: random
-layers through every data path, the complete digits network, a FIR filter, zero-skipping, the
-counters and the self-test.
+layers through every data path and buffer length, the complete digits network, the 64-byte
+image buffer, a FIR filter, zero-skipping, the counters and the self-test.
 
 ## External hardware
 

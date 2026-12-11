@@ -114,9 +114,17 @@ async def test_random_layers(dut):
         ref.apply(op)
         await host.op(op)
 
+    # Fill both buffers once at full length so no register is left undefined.
+    await do(("config", 0xA))
+    for _ in range(2):
+        for _ in range(4):
+            await do(("stream", [0] * 16, 1))
+        await do(("swap",))
+
     for it in range(2 if GATE_LEVEL else 300):
         await do(("clear", 2 | 8 if it % 3 == 0 else 0))
-        await do(("config", rng.randint(0, 1)))
+        # Zero-skipping and buffer lengths (A: 16/32/64 bytes, B: 16/32 bytes).
+        await do(("config", rng.randint(0, 1) | rng.choice([0, 0, 2]) | rng.choice([0, 0, 4, 8, 12])))
         await do(("set_mask", rng.choice([0xF, 0xF, 0x3, 0x5, 0x0])))
         await do(("set_scale", rng.randint(0, 1), rng.randint(0, 15), [rng.randint(0, 255) for _ in range(4)]))
         # Host-streamed pass, sometimes over several weight chunks.
@@ -128,17 +136,23 @@ async def test_random_layers(dut):
         await check_state(host, ref, f"iteration {it} streamed")
 
         # Buffer path: load activations, swap, run on-chip, chain requantise and push.
-        await do(("stream", random_acts(rng), 1))
+        for _ in range(ref.buf_len(1 - ref.src) // 16):
+            await do(("stream", random_acts(rng), 1))
         await do(("swap",))
-        await do(("load_w", random_weights(rng)))
         await do(("clear", 1))
-        for g in range(4):
-            await do(("run", 3))
-            await check_state(host, ref, f"iteration {it} run {g}")
-        # The 16 pushed results are now the next layer's input.
+        for g in range(ref.buf_len(1 - ref.src) // 4):
+            for c in range(ref.buf_len(ref.src) // 16):   # one weight chunk per 16 inputs
+                if c == 0 or rng.random() < 0.5:
+                    await do(("load_w", random_weights(rng)))
+                await do(("run", 0))
+            await do(("requant", 1))
+            if g < 4:
+                await check_state(host, ref, f"iteration {it} run {g}")
+        # The pushed results are now the next layer's input.
         await do(("swap",))
         await do(("load_bias", [rng.randint(-2000, 2000) for _ in range(4)]))
-        await do(("run", 0))
+        for c in range(ref.buf_len(ref.src) // 16):
+            await do(("run", 0))
         await do(("requant", 0))
         await do(("push",))
         await check_state(host, ref, f"iteration {it} chained")
@@ -153,7 +167,7 @@ async def test_random_layers(dut):
 
 @cocotb.test()
 async def test_digits_mlp(dut):
-    """A quantised 64-16-10 MLP recognises handwritten digits; logits must match the model."""
+    """A quantised 64-32-10 MLP recognises handwritten digits; logits must match the model."""
     host = Host(dut)
     await host.reset()
     with open(os.path.join(os.path.dirname(__file__), "mlp_digits.json")) as f:
@@ -178,12 +192,53 @@ async def test_digits_mlp(dut):
 
 
 @cocotb.test()
+async def test_image_buffer(dut):
+    """A 64-byte image is sent once; four RUNs per neuron group walk through it and
+    leave it in place, so every group of a 64-input layer reuses the same image."""
+    host, rng = Host(dut), random.Random(64)
+    await host.reset()
+    image = [rng.randint(-128, 127) for _ in range(64)]
+    await host.op(("config", 2 | (2 << 2)))       # A: 64 bytes, B: 32 bytes
+    await host.op(("clear", 8))
+    await host.op(("swap",))
+    for c in range(4):
+        await host.op(("stream", image[16 * c:16 * c + 16], 1))
+    await host.op(("swap",))
+    await host.op(("set_scale", 0, 8, [64] * 4))  # sum * 64 >> 8 = sum / 4, rounded
+    hidden = []
+    for g in range(2 if GATE_LEVEL else 8):
+        w = [[rng.randint(-8, 7) for _ in range(64)] for _ in range(4)]
+        await host.op(("clear", 1))
+        for c in range(4):
+            await host.op(("load_w", [row[16 * c:16 * c + 16] for row in w]))
+            await host.op(("run", 3 if c == 3 else 0))
+        want = [model.requant(sum(a * b for a, b in zip(row, image)) & 0xFFFFF, 64, 8, 0) for row in w]
+        got = await host.read_results()
+        assert got == want, f"group {g}: {got}, expected {want}"
+        hidden += want
+    if GATE_LEVEL:
+        return
+    # The 32 results are now in buffer B: use them as the input of a second layer.
+    await host.op(("swap",))
+    w = [[rng.randint(-8, 7) for _ in range(32)] for _ in range(4)]
+    await host.op(("clear", 1))
+    await host.op(("set_scale", 0, 5, [8] * 4))
+    for c in range(2):
+        await host.op(("load_w", [row[16 * c:16 * c + 16] for row in w]))
+        await host.op(("run", 1 if c == 1 else 0))
+    want = [model.requant(sum(a * b for a, b in zip(row, hidden)) & 0xFFFFF, 8, 5, 0) for row in w]
+    got = await host.read_results()
+    assert got == want, f"second layer: {got}, expected {want}"
+
+
+@cocotb.test()
 async def test_fir_filter(dut):
     """SHIFT_IN + RUN is a 4-channel 16-tap FIR filter over a sample stream."""
     host, rng = Host(dut), random.Random(11)
     await host.reset()
     taps = random_weights(rng)
     samples = [rng.randint(-128, 127) for _ in range(8 if GATE_LEVEL else 60)]
+    await host.op(("config", 0))                  # 16-byte buffers: a 16-sample window
     await host.op(("stream", [0] * 16, 1))        # start with an empty window
     await host.op(("swap",))
     await host.op(("load_w", taps))
@@ -204,6 +259,7 @@ async def test_counters(dut):
     """The MAC-step and clock counters measure a known workload."""
     host, rng = Host(dut), random.Random(7)
     await host.reset()
+    await host.op(("config", 0))
     await host.op(("load_w", random_weights(rng)))
     await host.op(("stream", random_acts(rng), 1))
     await host.op(("swap",))
