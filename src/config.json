@@ -30,6 +30,9 @@
   "GRT_DESIGN_REPAIR_MAX_SLEW_PCT": 30,
   "GRT_DESIGN_REPAIR_MAX_CAP_PCT": 30,
 
+  "//": "Small clock-tree clusters keep every clock buffer within the fan-out limit.",
+  "CTS_SINK_CLUSTERING_SIZE": 10,
+
   "//": "Hold slack margin - Increase them in case you are getting hold violations.",
   "PL_RESIZER_HOLD_SLACK_MARGIN": 0.1,
   "GRT_RESIZER_HOLD_SLACK_MARGIN": 0.05,
