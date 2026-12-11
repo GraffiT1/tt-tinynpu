@@ -16,7 +16,7 @@ SEVEN_SEG = [0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07,
 # READ indices
 RD_RES0, RD_ARGMAX, RD_BEST, RD_MISR_LO, RD_MISR_HI = 0, 4, 5, 6, 7
 RD_CYC0, RD_MACS0, RD_STATUS, RD_ID, RD_SEG = 8, 11, 13, 14, 15
-CHIP_ID = 0x4E
+CHIP_ID = 0x4F
 
 
 def sext(value, bits):
@@ -72,7 +72,7 @@ def encode(op):
         return [(0xD0 | args[0], 1)]
     if name == "shift_in":    # one int8 sample into the source buffer (sliding window)
         return [(0xC0, 1), (args[0] & 0xFF, 0)]
-    if name == "config":      # bit 0: zero-skipping
+    if name == "config":      # bit 0: zero-skipping, bit 1: buffer B is 32 bytes, bits 3:2: buffer A is 16/32/64 bytes
         return [(0xE0 | args[0], 1)]
     raise ValueError(name)
 
@@ -80,7 +80,8 @@ def encode(op):
 class TinyNPU:
     def __init__(self):
         self.w = [[0] * 16 for _ in range(4)]      # head tap first
-        self.abuf = [[0] * 16, [0] * 16]           # head byte first
+        self.abuf = [[0] * 64, [0] * 32]           # physical registers A and B, head byte first
+        self.len_a, self.len_b = 0, 0              # configured lengths: A 16/32/64, B 16/32
         self.src = 0
         self.acc = [0] * 4
         self.res = [0] * 4
@@ -97,15 +98,26 @@ class TinyNPU:
         if not (self.zero_skip and act & 0xFF == 0):   # skipped steps are not counted
             self.macs = (self.macs + 1) & 0xFFFF
 
+    def buf_len(self, which):
+        return (16, 32, 64, 64)[self.len_a] if which == 0 else (16, 32)[self.len_b]
+
+    def _shift(self, which, byte):
+        """One step of a buffer ring: everything moves one place, `byte` enters at the tail."""
+        buf = self.abuf[which]
+        buf.pop(0)
+        buf.append(byte & 0xFF)
+        n = self.buf_len(which)
+        if n < len(buf):
+            buf[n - 1] = byte & 0xFF
+
     def _push(self, byte):
-        dst = self.abuf[1 - self.src]
-        dst.pop(0)
-        dst.append(byte & 0xFF)
+        self._shift(1 - self.src, byte)
 
     def _run(self):
-        buf = self.abuf[self.src]
-        for byte in buf:
-            self._mac(byte)
+        for _ in range(16):                        # 16 steps; the ring rotates by 16 bytes
+            head = self.abuf[self.src][0]
+            self._mac(head)
+            self._shift(self.src, head)
 
     def _requant(self):
         for lane in range(4):
@@ -162,11 +174,11 @@ class TinyNPU:
         elif name == "set_mask":
             self.mask = args[0]
         elif name == "shift_in":
-            src = self.abuf[self.src]
-            src.pop(0)
-            src.append(args[0] & 0xFF)
+            self._shift(self.src, args[0])
         elif name == "config":
             self.zero_skip = args[0] & 1
+            self.len_b = (args[0] >> 1) & 1
+            self.len_a = (args[0] >> 2) & 3
         else:
             raise ValueError(name)
 
@@ -195,29 +207,38 @@ def bist_signature():
     return misr
 
 
-def mlp_program(net, image):
-    """Ops that run the 64-16-10 digits MLP in `net` on one 64-pixel image."""
-    ops = [("clear", 2 | 8)]
+def mlp_program(net, image, zero_skip=0):
+    """Ops that run the 64-H-10 digits MLP in `net` (H = 16 or 32) on one 64-pixel image.
+
+    The image is sent once and stays in buffer A; the hidden layer collects in buffer B.
+    """
     l1, l2 = net["layer1"], net["layer2"]
-    for g in range(4):                       # 4 groups of 4 hidden neurons
+    hidden = len(l1["bias"])
+    ops = [("config", zero_skip | (2 if hidden == 32 else 0) | (2 << 2)),
+           ("clear", 2 | 8), ("swap",)]                 # source = B, so STREAM fills A
+    for c in range(4):
+        ops.append(("stream", image[16 * c:16 * c + 16], 1))
+    ops += [("swap",), ("set_mask", 0)]                  # source = A, results go to B
+    for g in range(hidden // 4):                         # groups of 4 hidden neurons
         rows = range(4 * g, 4 * g + 4)
         ops.append(("load_bias", [l1["bias"][r] for r in rows]))
-        for c in range(4):                   # 4 chunks of 16 inputs
-            ops.append(("load_w", [l1["weight"][r][16 * c:16 * c + 16] for r in rows]))
-            ops.append(("stream", image[16 * c:16 * c + 16], 2))
         ops.append(("set_scale", 1, l1["shift"][g], [l1["scale"][r] for r in rows]))
-        ops.append(("set_mask", 0))
-        ops.append(("requant", 1))           # results go straight into the hidden buffer
-    ops.append(("swap",))
-    for g in range(3):                       # 10 outputs: 4 + 4 + 2
+        for c in range(4):                               # 4 weight chunks of 16 inputs
+            ops.append(("load_w", [l1["weight"][r][16 * c:16 * c + 16] for r in rows]))
+            ops.append(("run", 3 if c == 3 else 0))      # last chunk: requantise and push
+    ops.append(("swap",))                                # source = B (the hidden layer)
+    chunks = hidden // 16
+    for g in range(3):                                   # 10 outputs: 4 + 4 + 2
         rows = [4 * g + i for i in range(4)]
-        zero = [0] * 16
+        zero = [0] * hidden
         ops.append(("load_bias", [l2["bias"][r] if r < 10 else 0 for r in rows]))
-        ops.append(("load_w", [l2["weight"][r] if r < 10 else zero for r in rows]))
         ops.append(("set_scale", 0, l2["shift"][g], [l2["scale"][r] if r < 10 else 0 for r in rows]))
         ops.append(("set_mask", 0xF if g < 2 else 0x3))
-        ops.append(("run", 1))
-        ops.append(("logits", g))            # marker: read the 4 results here
+        for c in range(chunks):
+            w = [(l2["weight"][r] if r < 10 else zero)[16 * c:16 * c + 16] for r in rows]
+            ops.append(("load_w", w))
+            ops.append(("run", 1 if c == chunks - 1 else 0))
+        ops.append(("logits", g))                        # marker: read the 4 results here
     return ops
 
 

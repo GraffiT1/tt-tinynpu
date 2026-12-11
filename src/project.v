@@ -1,12 +1,13 @@
 /*
- * TinyNPU - a 4-lane W4A8 neural-network inference engine for Tiny Tapeout.
+ * TinyNPU v2 - a 4-lane W4A8 neural-network inference engine for Tiny Tapeout.
  *
  * Copyright (c) 2026 GraffiT1
  * SPDX-License-Identifier: Apache-2.0
  *
  * - 4 multiply-accumulate lanes: int8 activation x int4 weight, 20-bit accumulators
  * - 16-tap weight store per lane (circular shift registers, weight-stationary)
- * - two 16-byte activation buffers (ping-pong) so layers chain on-chip
+ * - two activation buffers (ping-pong) so layers chain on-chip: buffer A holds
+ *   16, 32 or 64 bytes (a whole 8x8 image), buffer B holds 16 or 32 bytes
  * - hardware requantisation: per-lane 8-bit scale, shared shift, round, ReLU, int8 saturation
  * - argmax unit with 7-segment output, performance counters
  * - zero-skipping (idle multipliers on zero activations) and a shift-in mode
@@ -103,6 +104,8 @@ module tt_um_graffit1_tinynpu (
   reg [3:0]  mask;         // lanes that take part in the argmax
   reg        src_sel;      // which activation buffer RUN reads
   reg        zero_skip;    // skip MAC steps whose activation is zero
+  reg [1:0]  len_a;        // length of buffer A: 0 = 16, 1 = 32, 2 or 3 = 64 bytes
+  reg        len_b;        // length of buffer B: 0 = 16, 1 = 32 bytes
   reg        run_q;
   reg        chain_rq, chain_push;
   reg [4:0]  cnt;
@@ -125,7 +128,8 @@ module tt_um_graffit1_tinynpu (
 
   // Datapath registers (no reset: always written before they are used)
   reg [255:0] wsr;         // 4 lanes x 16 taps x 4 bits, head tap at the low end
-  reg [127:0] abuf0, abuf1;
+  reg [511:0] abuf0;       // buffer A: 64 bytes, head byte at the low end
+  reg [255:0] abuf1;       // buffer B: 32 bytes
   reg [7:0]   act_q;       // activation and weights of the MAC step in flight
   reg [15:0]  w_q;
   reg         step_valid;
@@ -174,16 +178,31 @@ module tt_um_graffit1_tinynpu (
   wire       a_push    = push_bus || (state == S_PUSH) || b_filla;
   wire [7:0] push_byte = push_bus ? rxd : b_filla ? lfsr[7:0] : res[{cnt[1:0], 3'b000} +: 8];
 
+  // Each buffer is a ring of bytes: a MAC step rotates it by one byte, a push
+  // drops the oldest byte and enters a new one at the tail. The tail position
+  // follows the configured length, so a shorter ring simply uses the low end
+  // of the register. RUN always takes 16 steps: a 64-byte buffer is consumed
+  // in four RUNs (with a new weight chunk for each) and is then back at its
+  // start, ready for the next group of neurons.
   // SHIFT_IN pushes a host byte into the *source* buffer: the oldest sample
-  // drops out, which makes the buffer a 16-sample sliding window.
-  always @(posedge clk) begin
-    if (mac_run && !src_sel) abuf0 <= {abuf0[7:0], abuf0[127:8]};
-    else if (a_push && src_sel) abuf0 <= {push_byte, abuf0[127:8]};
-    else if (shift_in && !src_sel) abuf0 <= {rxd, abuf0[127:8]};
+  // drops out, which makes the buffer a sliding window.
+  wire       rot_a = mac_run && !src_sel;
+  wire       rot_b = mac_run && src_sel;
+  wire       sh_a  = rot_a || (a_push && src_sel) || (shift_in && !src_sel);
+  wire       sh_b  = rot_b || (a_push && !src_sel) || (shift_in && src_sel);
+  wire [7:0] in_a  = rot_a ? abuf0[7:0] : (a_push && src_sel) ? push_byte : rxd;
+  wire [7:0] in_b  = rot_b ? abuf1[7:0] : (a_push && !src_sel) ? push_byte : rxd;
 
-    if (mac_run && src_sel) abuf1 <= {abuf1[7:0], abuf1[127:8]};
-    else if (a_push && !src_sel) abuf1 <= {push_byte, abuf1[127:8]};
-    else if (shift_in && src_sel) abuf1 <= {rxd, abuf1[127:8]};
+  always @(posedge clk) begin
+    if (sh_a) begin
+      abuf0 <= {in_a, abuf0[511:8]};
+      if (len_a == 2'd1) abuf0[255:248] <= in_a;
+      if (len_a == 2'd0) abuf0[127:120] <= in_a;
+    end
+    if (sh_b) begin
+      abuf1 <= {in_b, abuf1[255:8]};
+      if (!len_b) abuf1[127:120] <= in_b;
+    end
   end
 
   // ------------------------------------------------------------------
@@ -270,6 +289,8 @@ module tt_um_graffit1_tinynpu (
       st_flags    <= 2'd0;
       src_sel     <= 1'b0;
       zero_skip   <= 1'b0;
+      len_a       <= 2'd0;
+      len_b       <= 1'b0;
       run_q       <= 1'b0;
       chain_rq    <= 1'b0;
       chain_push  <= 1'b0;
@@ -336,6 +357,8 @@ module tt_um_graffit1_tinynpu (
                 scale       <= BIST_SCALE;
                 shift       <= BIST_SHIFT;
                 relu        <= 1'b0;
+                len_a       <= 2'd0;  // the self-test works on 16-byte buffers
+                len_b       <= 1'b0;
                 chain_rq    <= 1'b1;
                 chain_push  <= 1'b0;
                 state       <= S_B_FILLW;
@@ -343,7 +366,11 @@ module tt_um_graffit1_tinynpu (
               end
               4'hC: pay_mode <= P_SI;
               4'hD: mask <= rxd[3:0];  // SET_MASK
-              4'hE: zero_skip <= rxd[0];  // CONFIG
+              4'hE: begin  // CONFIG: [0] zero-skipping, [1] buffer B length, [3:2] buffer A length
+                zero_skip <= rxd[0];
+                len_b     <= rxd[1];
+                len_a     <= rxd[3:2];
+              end
               default: ;
             endcase
           end else if (is_pay) begin
@@ -557,8 +584,8 @@ module tt_um_graffit1_tinynpu (
       4'd10: out_reg <= cyc[23:16];
       4'd11: out_reg <= macs[7:0];
       4'd12: out_reg <= macs[15:8];
-      4'd13: out_reg <= {bist_done, bist_pass, bist_fail, am_valid, src_sel, relu, zero_skip, 1'b0};
-      4'd14: out_reg <= 8'h4E;  // 'N'
+      4'd13: out_reg <= {bist_done, bist_pass, bist_fail, am_valid, src_sel, relu, zero_skip, len_b};
+      4'd14: out_reg <= 8'h4F;  // chip ID (v1: 8'h4E)
       default: out_reg <= {1'b0, am_valid ? seg : 7'h40};  // recognised class on the 7-segment display
     endcase
   end

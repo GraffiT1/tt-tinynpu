@@ -3,7 +3,8 @@
 # TinyNPU - a W4A8 neural-network inference engine for Tiny Tapeout
 
 A 4-lane int8 x int4 multiply-accumulate engine with a weight-stationary store, on-chip layer
-chaining through two activation buffers, hardware requantisation (per-channel scale, rounding,
+chaining through two activation buffers (64 and 32 bytes: a whole 8x8 image stays on the chip
+and hidden layers can have 32 neurons), hardware requantisation (per-channel scale, rounding,
 ReLU, saturation), an argmax unit with 7-segment output, performance counters and an at-speed
 built-in self-test with a pass/fail pin.
 
