@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 GraffiT1
 # SPDX-License-Identifier: Apache-2.0
-"""Train a 64-32-10 MLP on the scikit-learn 8x8 digits and quantise it for TinyNPU.
+"""Train a 64-H-10 MLP (H = 64 by default; HIDDEN=16 or 32 for smaller ones) on the scikit-learn 8x8 digits and quantise it for TinyNPU.
 
 Weights become int4 with one scale per output neuron, activations int8.
 Writes test/mlp_digits.json (network, a few test images and the measured accuracy).
@@ -19,8 +19,8 @@ from sklearn.model_selection import train_test_split
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "test"))
 from model import mlp_infer  # noqa: E402
 
-HIDDEN = int(os.environ.get("HIDDEN", "32"))   # 16 or 32 neurons in the hidden layer
-rng = np.random.default_rng(1)
+HIDDEN = int(os.environ.get("HIDDEN", "64"))   # 16, 32 or 64 neurons in the hidden layer
+rng = np.random.default_rng(int(os.environ.get("SEED", "1")))
 digits = load_digits()
 X = (digits.data * 7).astype(np.int64)          # 0..112, fits int8
 Xtr, Xte, ytr, yte = train_test_split(X, digits.target, test_size=0.25, random_state=0)
@@ -100,5 +100,5 @@ out = {
     "test_images": len(yte),
     "samples": [{"image": [int(v) for v in Xte[i]], "label": int(yte[i])} for i in range(16)],
 }
-with open(os.path.join(os.path.dirname(__file__), "..", "test", "mlp_digits.json"), "w") as f:
+with open(os.environ.get("OUT", os.path.join(os.path.dirname(__file__), "..", "test", "mlp_digits.json")), "w") as f:
     json.dump(out, f, separators=(",", ":"))

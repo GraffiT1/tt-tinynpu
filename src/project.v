@@ -1,5 +1,5 @@
 /*
- * TinyNPU v2 - a 4-lane W4A8 neural-network inference engine for Tiny Tapeout.
+ * TinyNPU v3 - a 4-lane W4A8 neural-network inference engine for Tiny Tapeout.
  *
  * Copyright (c) 2026 GraffiT1
  * SPDX-License-Identifier: Apache-2.0
@@ -7,8 +7,10 @@
  * - 4 multiply-accumulate lanes: int8 activation x int4 weight, 20-bit accumulators
  * - 16-tap weight store per lane (circular shift registers, weight-stationary)
  * - two activation buffers (ping-pong) so layers chain on-chip: buffer A holds
- *   16, 32 or 64 bytes (a whole 8x8 image), buffer B holds 16 or 32 bytes
+ *   16, 32 or 64 bytes (a whole 8x8 image), buffer B holds 16, 32 or 64 bytes
  * - hardware requantisation: per-lane 8-bit scale, shared shift, round, ReLU, int8 saturation
+ *   (radix-4 multiply and a one-clock barrel shift: 8 clocks per lane)
+ * - sticky overflow and saturation flags on two pins
  * - argmax unit with 7-segment output, performance counters
  * - zero-skipping (idle multipliers on zero activations) and a shift-in mode
  *   that turns the source buffer into a sliding window (FIR / 1-D convolution)
@@ -39,8 +41,8 @@ module tt_um_graffit1_tinynpu (
   localparam B_RUN = 1;       // 16 MAC steps from the source buffer
   localparam B_FLUSH = 2;     // last products enter the accumulators
   localparam B_RQ_LOAD = 3;   // requantise: start a lane
-  localparam B_RQ_MUL = 4;    // 8 shift-add steps: acc * scale
-  localparam B_RQ_SHIFT = 5;  // arithmetic shift right, one bit per clock
+  localparam B_RQ_MUL = 4;    // 4 radix-4 steps: acc * scale
+  localparam B_RQ_SHIFT = 5;  // arithmetic shift right (barrel shifter, one clock)
   localparam B_RQ_ROUND = 6;  // add the rounding bit
   localparam B_RQ_WRITE = 7;  // ReLU, saturate, store, argmax
   localparam B_PUSH = 8;      // push the 4 results into the destination buffer
@@ -119,12 +121,16 @@ module tt_um_graffit1_tinynpu (
   reg        src_sel;      // which activation buffer RUN reads
   reg        zero_skip;    // skip MAC steps whose activation is zero
   reg [1:0]  len_a;        // length of buffer A: 0 = 16, 1 = 32, 2 or 3 = 64 bytes
-  reg        len_b;        // length of buffer B: 0 = 16, 1 = 32 bytes
+  reg [1:0]  len_b;        // length of buffer B: 0 = 16, 1 = 32, 2 or 3 = 64 bytes
   reg        run_q;
   reg        chain_rq, chain_push;
   reg [4:0]  cnt;
   reg [1:0]  rq_lane;
   reg [27:0] rq_a;
+  reg [19:0] rq_acc;       // accumulator of the lane being requantised
+  reg [7:0]  rq_scl;       // its scale, shifted out two bits per step
+  reg        sat_flag;     // sticky: a result was clipped to int8
+  reg        ovf_flag;     // sticky: a 20-bit accumulator overflowed
   reg        rq_rbit;
   reg [31:0] res;          // 4 x int8 results
   reg [7:0]  am_best;
@@ -143,7 +149,7 @@ module tt_um_graffit1_tinynpu (
   // Datapath registers (no reset: always written before they are used)
   reg [255:0] wsr;         // 4 lanes x 16 taps x 4 bits, head tap at the low end
   reg [511:0] abuf0;       // buffer A: 64 bytes, head byte at the low end
-  reg [255:0] abuf1;       // buffer B: 32 bytes
+  reg [511:0] abuf1;       // buffer B: 64 bytes
   reg [7:0]   act_q;       // activation and weights of the MAC step in flight
   reg [15:0]  w_q;
   reg         step_valid;
@@ -216,8 +222,9 @@ module tt_um_graffit1_tinynpu (
       if (len_a == 2'd0) abuf0[127:120] <= in_a;
     end
     if (sh_b) begin
-      abuf1 <= {in_b, abuf1[255:8]};
-      if (!len_b) abuf1[127:120] <= in_b;
+      abuf1 <= {in_b, abuf1[511:8]};
+      if (len_b == 2'd1) abuf1[255:248] <= in_b;
+      if (len_b == 2'd0) abuf1[127:120] <= in_b;
     end
   end
 
@@ -246,6 +253,7 @@ module tt_um_graffit1_tinynpu (
     if (mac_en) act_q <= act;
   end
 
+  wire [3:0] ovf_lane;
   genvar g;
   generate
     for (g = 0; g < 4; g = g + 1) begin : lane
@@ -258,6 +266,9 @@ module tt_um_graffit1_tinynpu (
                         (g % 2 == 1) ? rxd[7:4] : rxd[3:0];
       wire signed [11:0] product = $signed(act_q) * $signed(w_q[g*4 +: 4]);
       wire [11:0] prod_q = prod[g*12 +: 12];
+      wire [19:0] acc_g  = acc[g*20 +: 20];
+      wire [19:0] acc_n  = acc_g + {{8{prod_q[11]}}, prod_q};
+      assign ovf_lane[g] = prod_valid && (acc_g[19] == prod_q[11]) && (acc_n[19] != acc_g[19]);
 
       always @(posedge clk) begin
         if (w_sh) wsr[g*64 +: 64] <= {w_in, wsr[g*64+4 +: 60]};
@@ -267,7 +278,7 @@ module tt_um_graffit1_tinynpu (
 
         if (acc_clr) acc[g*20 +: 20] <= 20'd0;
         else if (load_b && (pay_idx[2:1] == g)) acc[g*20 +: 20] <= {{4{rxd[7]}}, rxd, hold};
-        else if (prod_valid) acc[g*20 +: 20] <= acc[g*20 +: 20] + {{8{prod_q[11]}}, prod_q};
+        else if (prod_valid) acc[g*20 +: 20] <= acc_n;
       end
     end
   endgenerate
@@ -275,16 +286,21 @@ module tt_um_graffit1_tinynpu (
   // ------------------------------------------------------------------
   // Requantisation datapath (shared by the 4 lanes, one after the other)
   // ------------------------------------------------------------------
-  wire        rq_mul   = state[B_RQ_MUL];
-  wire        m_bit    = scale[{rq_lane, cnt[2:0]}];
-  wire [27:0] add_x    = rq_mul ? {rq_a[26:0], 1'b0} : rq_a;
-  wire [27:0] add_y    = (rq_mul && m_bit) ? {{8{acc_sel[19]}}, acc_sel} : 28'd0;
-  wire        add_c    = state[B_RQ_ROUND] && rq_rbit;
-  wire [27:0] add_out  = add_x + add_y + {27'd0, add_c};
+  // Multiply: 4 steps, two scale bits per step, most significant bits first.
+  wire [27:0] acc_x   = {{8{rq_acc[19]}}, rq_acc};
+  wire [27:0] mul_out = {rq_a[25:0], 2'b00} + (rq_scl[7] ? {acc_x[26:0], 1'b0} : 28'd0)
+                                            + (rq_scl[6] ? acc_x : 28'd0);
+  // Shift: the whole arithmetic shift in one clock; the last bit shifted out rounds the result.
+  wire [27:0] shr_out = $signed(rq_a) >>> shift;
+  wire [15:0] shr_x   = {rq_a[14:0], 1'b0};
+  wire        shr_bit = shr_x[shift];           // bit (shift - 1) of rq_a, or 0
+  wire [27:0] rnd_out = rq_a + {27'd0, rq_rbit};
 
   wire       sat_hi = !rq_a[27] && (|rq_a[26:7]);
   wire       sat_lo = rq_a[27] && !(&rq_a[26:7]);
   wire [7:0] sat_v  = (relu && rq_a[27]) ? 8'd0 : sat_hi ? 8'd127 : sat_lo ? 8'h80 : rq_a[7:0];
+
+  wire       sat_clip = (sat_hi || sat_lo) && !(relu && rq_a[27]);
 
   wire am_take = mask[rq_lane] && (!am_valid || ($signed(sat_v) > $signed(am_best)));
 
@@ -306,7 +322,7 @@ module tt_um_graffit1_tinynpu (
       src_sel     <= 1'b0;
       zero_skip   <= 1'b0;
       len_a       <= 2'd0;
-      len_b       <= 1'b0;
+      len_b       <= 2'd0;
       run_q       <= 1'b0;
       chain_rq    <= 1'b0;
       chain_push  <= 1'b0;
@@ -324,11 +340,13 @@ module tt_um_graffit1_tinynpu (
             pay_mode <= P_NONE;
             pay_idx  <= 6'd0;
             case (op)
-              4'h1: begin  // CLEAR: [0] accumulators, [1] argmax, [2] counters, [3] buffer select
+              4'h1: begin  // CLEAR: [0] accumulators, [1] argmax and flags, [2] counters, [3] buffer select
                 if (rxd[1]) begin
                   am_valid <= 1'b0;
                   am_cnt   <= 4'd0;
                   am_idx   <= 4'd0;
+                  sat_flag <= 1'b0;
+                  ovf_flag <= 1'b0;
                 end
                 if (rxd[2]) count_en <= 1'b1;
                 if (rxd[3]) src_sel <= 1'b0;
@@ -374,7 +392,7 @@ module tt_um_graffit1_tinynpu (
                 shift       <= BIST_SHIFT;
                 relu        <= 1'b0;
                 len_a       <= 2'd0;  // the self-test works on 16-byte buffers
-                len_b       <= 1'b0;
+                len_b       <= 2'd0;
                 chain_rq    <= 1'b1;
                 chain_push  <= 1'b0;
                 state       <= S_B_FILLW;
@@ -384,9 +402,10 @@ module tt_um_graffit1_tinynpu (
               4'hD: mask <= rxd[3:0];  // SET_MASK
               4'hE: begin  // CONFIG: [0] zero-skipping, [1] buffer B length, [3:2] buffer A length
                 zero_skip <= rxd[0];
-                len_b     <= rxd[1];
+                len_b     <= {1'b0, rxd[1]};
                 len_a     <= rxd[3:2];
               end
+              4'hF: len_b <= rxd[1:0];  // CONFIG_B: buffer B length (0 = 16, 1 = 32, 2 = 64 bytes)
               default: ;
             endcase
           end else if (is_pay) begin
@@ -423,40 +442,35 @@ module tt_um_graffit1_tinynpu (
         end
 
         state[B_RQ_LOAD]: begin
-          rq_a  <= 28'd0;
-          cnt   <= 5'd7;
+          rq_a   <= 28'd0;
+          rq_acc <= acc_sel;
+          rq_scl <= scale[{rq_lane, 3'b000} +: 8];
+          cnt    <= 5'd3;
           state <= S_RQ_MUL;
           if (bist_active) misr <= lfsr_step(misr) ^ acc_sel[15:0] ^ {12'd0, acc_sel[19:16]};
         end
 
         state[B_RQ_MUL]: begin
-          rq_a <= add_out;
-          if (cnt == 5'd0) begin
-            cnt     <= {1'b0, shift};
-            rq_rbit <= 1'b0;
-            state   <= S_RQ_SHIFT;
-          end else begin
-            cnt <= cnt - 5'd1;
-          end
+          rq_a   <= mul_out;
+          rq_scl <= {rq_scl[5:0], 2'b00};
+          cnt    <= cnt - 5'd1;
+          if (cnt == 5'd0) state <= S_RQ_SHIFT;
         end
 
         state[B_RQ_SHIFT]: begin
-          if (cnt == 5'd0) begin
-            state <= S_RQ_ROUND;
-          end else begin
-            rq_a    <= {rq_a[27], rq_a[27:1]};
-            rq_rbit <= rq_a[0];
-            cnt     <= cnt - 5'd1;
-          end
+          rq_a    <= shr_out;
+          rq_rbit <= shr_bit;
+          state   <= S_RQ_ROUND;
         end
 
         state[B_RQ_ROUND]: begin
-          rq_a  <= add_out;
+          rq_a  <= rnd_out;
           state <= S_RQ_WRITE;
         end
 
         state[B_RQ_WRITE]: begin
           res[{rq_lane, 3'b000} +: 8] <= sat_v;
+          if (sat_clip && !bist_active) sat_flag <= 1'b1;
           if (mask[rq_lane]) am_cnt <= am_cnt + 4'd1;
           if (am_take) begin
             am_best  <= sat_v;
@@ -516,6 +530,8 @@ module tt_um_graffit1_tinynpu (
         default: state <= S_IDLE;
       endcase
 
+      if ((|ovf_lane) && !bist_active) ovf_flag <= 1'b1;
+
       // Any command byte ends a running self-test.
       if (stb && rxc && bist_active) begin
         bist_active <= 1'b0;
@@ -536,6 +552,8 @@ module tt_um_graffit1_tinynpu (
       out_sel  <= 4'd15;
       cnt      <= 5'd0;
       rq_lane  <= 2'd0;
+      sat_flag <= 1'b0;
+      ovf_flag <= 1'b0;
     end
     if (rst_a) begin
       lfsr     <= LFSR_SEED;
@@ -600,15 +618,15 @@ module tt_um_graffit1_tinynpu (
       4'd10: out_reg <= cyc[23:16];
       4'd11: out_reg <= macs[7:0];
       4'd12: out_reg <= macs[15:8];
-      4'd13: out_reg <= {bist_done, bist_pass, bist_fail, am_valid, src_sel, relu, zero_skip, len_b};
-      4'd14: out_reg <= 8'h4F;  // chip ID (v1: 8'h4E)
+      4'd13: out_reg <= {bist_done, bist_pass, bist_fail, am_valid, src_sel, relu, zero_skip, |len_b};
+      4'd14: out_reg <= 8'h50;  // chip ID (v1: 8'h4E, v2: 8'h4F)
       default: out_reg <= {1'b0, am_valid ? seg : 7'h40};  // recognised class on the 7-segment display
     endcase
   end
 
   assign uo_out  = out_reg;
-  assign uio_out = {heartbeat, bist_pass, bist_done, busy, 4'b0000};
-  assign uio_oe  = 8'b1111_0000;
+  assign uio_out = {heartbeat, bist_pass, bist_done, busy, ovf_flag, sat_flag, 2'b00};
+  assign uio_oe  = 8'b1111_1100;
 
   // List all unused inputs to prevent warnings
   wire _unused = &{ena, uio_in[7:2], 1'b0};

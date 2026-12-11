@@ -1,11 +1,11 @@
 ![](../../workflows/gds/badge.svg) ![](../../workflows/docs/badge.svg) ![](../../workflows/test/badge.svg) ![](../../workflows/fpga/badge.svg)
 
-# TinyNPU - a W4A8 neural-network inference engine for Tiny Tapeout
+# TinyNPU v3 - a W4A8 neural-network inference engine for Tiny Tapeout
 
 A 4-lane int8 x int4 multiply-accumulate engine with a weight-stationary store, on-chip layer
-chaining through two activation buffers (64 and 32 bytes: a whole 8x8 image stays on the chip
-and hidden layers can have 32 neurons), hardware requantisation (per-channel scale, rounding,
-ReLU, saturation), an argmax unit with 7-segment output, performance counters and an at-speed
+chaining through two 64-byte activation buffers (a whole 8x8 image stays on the chip and
+hidden layers can have 64 neurons), fast hardware requantisation (per-channel scale, rounding,
+ReLU, saturation; 8 clocks per lane), overflow and saturation flag pins, an argmax unit with 7-segment output, performance counters and an at-speed
 built-in self-test with a pass/fail pin.
 
 - [Read the documentation for project](docs/info.md)

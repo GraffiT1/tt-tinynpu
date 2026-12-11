@@ -45,8 +45,8 @@ pinout:
   # Bidirectional pins
   uio[0]: "STROBE (in, toggle per byte)"
   uio[1]: "CMD (in, 1 = command byte)"
-  uio[2]: ""
-  uio[3]: ""
+  uio[2]: "SAT (out, a result was clipped)"
+  uio[3]: "OVF (out, an accumulator overflowed)"
   uio[4]: "BUSY (out)"
   uio[5]: "BIST_DONE (out)"
   uio[6]: "BIST_PASS (out)"

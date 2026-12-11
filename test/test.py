@@ -91,6 +91,8 @@ async def check_state(host, ref, what):
     assert await host.read(model.RD_SEG) == ref.seven_seg(), f"{what}: 7-segment"
     if ref.am_valid:
         assert model.sext(await host.read(model.RD_BEST), 8) == ref.am_best, f"{what}: argmax value"
+    flags = (int(host.dut.uio_out.value) >> 2) & 3
+    assert flags == ref.sat_flag | (ref.ovf_flag << 1), f"{what}: flags {flags}"
 
 
 @cocotb.test()
@@ -98,7 +100,8 @@ async def test_reset_and_id(dut):
     """After reset the chip is idle, shows '-' on the 7-segment output and answers its ID."""
     host = Host(dut)
     await host.reset()
-    assert int(dut.uio_oe.value) == 0xF0
+    assert int(dut.uio_oe.value) == 0xFC
+    assert (int(dut.uio_out.value) >> 2) & 3 == 0, "flags are clear after reset"
     assert not host.busy()
     assert int(dut.uo_out.value) == 0x40, "7-segment output must show '-' before any inference"
     assert await host.read(model.RD_ID) == model.CHIP_ID
@@ -165,15 +168,13 @@ async def test_random_layers(dut):
         await check_state(host, ref, f"iteration {it} sliding window")
 
 
-@cocotb.test()
-async def test_digits_mlp(dut):
-    """A quantised 64-32-10 MLP recognises handwritten digits; logits must match the model."""
+async def run_digits(dut, name, count):
     host = Host(dut)
     await host.reset()
-    with open(os.path.join(os.path.dirname(__file__), "mlp_digits.json")) as f:
+    with open(os.path.join(os.path.dirname(__file__), name)) as f:
         data = json.load(f)
     correct = 0
-    samples = data["samples"][: 1 if GATE_LEVEL else 16]
+    samples = data["samples"][:count]
     for n, sample in enumerate(samples):
         want_logits, want_digit = model.mlp_infer(data["net"], sample["image"])
         logits = []
@@ -187,8 +188,63 @@ async def test_digits_mlp(dut):
         assert digit == want_digit
         assert await host.read(model.RD_SEG) == model.SEVEN_SEG[digit]
         correct += digit == sample["label"]
-    dut._log.info(f"{correct}/{len(samples)} digits recognised, {host.bytes_sent} bytes sent")
+    dut._log.info(f"{name}: {correct}/{len(samples)} digits recognised, {host.bytes_sent} bytes sent")
     assert correct >= len(samples) - (0 if GATE_LEVEL else 2)
+
+
+@cocotb.test()
+async def test_digits_mlp(dut):
+    """A quantised 64-64-10 MLP recognises handwritten digits; logits must match the model."""
+    await run_digits(dut, "mlp_digits.json", 1 if GATE_LEVEL else 16)
+
+
+@cocotb.test()
+async def test_digits_mlp_h32(dut):
+    """The 64-32-10 network of TinyNPU v2 runs unchanged."""
+    await run_digits(dut, "mlp_digits_h32.json", 1 if GATE_LEVEL else 8)
+
+
+@cocotb.test()
+async def test_flags(dut):
+    """uio[2] reports a clipped result, uio[3] an accumulator overflow; CLEAR[1] resets both."""
+    host, ref = Host(dut), TinyNPU()
+    await host.reset()
+
+    async def do(op):
+        ref.apply(op)
+        await host.op(op)
+
+    def flags():
+        return (int(dut.uio_out.value) >> 2) & 3
+
+    await do(("config", 0))
+    await do(("stream", [127] * 16, 1))
+    await do(("swap",))
+    await do(("load_w", [[7] * 16, [-8] * 16, [1] * 16, [0] * 16]))
+    await do(("set_scale", 0, 15, [1, 1, 1, 1]))
+    await do(("clear", 1 | 2))
+    await do(("run", 1))                      # small results: nothing clips
+    await check_state(host, ref, "no flags")
+    assert flags() == 0
+    await do(("set_scale", 0, 0, [255, 255, 1, 1]))
+    await do(("requant", 0))                  # lanes 0 and 1 clip to +127 / -128
+    await check_state(host, ref, "saturation")
+    assert flags() == 1 and ref.res[:2] == [127, -128]
+    await do(("set_scale", 1, 0, [1, 255, 1, 1]))
+    await do(("clear", 2))
+    await do(("requant", 0))                  # ReLU clamps the negative lane: not a clip
+    assert ref.sat_flag == 1                  # lane 0 (14224 * 1) still clips
+    await check_state(host, ref, "relu")
+    await do(("clear", 2))
+    assert flags() == 0
+    for _ in range(2 if GATE_LEVEL else 40):  # 40 x 16 x 127 x 7 leaves the 20-bit range
+        await do(("run", 0))
+    await do(("requant", 0))
+    await check_state(host, ref, "overflow")
+    if not GATE_LEVEL:
+        assert flags() & 2 and ref.ovf_flag
+    await do(("clear", 2))
+    assert flags() == 0
 
 
 @cocotb.test()

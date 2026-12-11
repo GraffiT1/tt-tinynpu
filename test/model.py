@@ -16,7 +16,7 @@ SEVEN_SEG = [0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07,
 # READ indices
 RD_RES0, RD_ARGMAX, RD_BEST, RD_MISR_LO, RD_MISR_HI = 0, 4, 5, 6, 7
 RD_CYC0, RD_MACS0, RD_STATUS, RD_ID, RD_SEG = 8, 11, 13, 14, 15
-CHIP_ID = 0x4F
+CHIP_ID = 0x50
 
 
 def sext(value, bits):
@@ -36,6 +36,14 @@ def requant(acc, scale, shift, relu):
     if relu and v < 0:
         return 0
     return max(-128, min(127, v))
+
+
+def requant_clips(acc, scale, shift, relu):
+    """True if the int8 saturation changes the result (ReLU clamping does not count)."""
+    v = sext(acc, 20) * scale
+    if shift:
+        v = (v + (1 << (shift - 1))) >> shift
+    return not (relu and v < 0) and not -128 <= v <= 127
 
 
 def encode(op):
@@ -74,14 +82,16 @@ def encode(op):
         return [(0xC0, 1), (args[0] & 0xFF, 0)]
     if name == "config":      # bit 0: zero-skipping, bit 1: buffer B is 32 bytes, bits 3:2: buffer A is 16/32/64 bytes
         return [(0xE0 | args[0], 1)]
+    if name == "config_b":    # buffer B length: 0 = 16, 1 = 32, 2 = 64 bytes
+        return [(0xF0 | args[0], 1)]
     raise ValueError(name)
 
 
 class TinyNPU:
     def __init__(self):
         self.w = [[0] * 16 for _ in range(4)]      # head tap first
-        self.abuf = [[0] * 64, [0] * 32]           # physical registers A and B, head byte first
-        self.len_a, self.len_b = 0, 0              # configured lengths: A 16/32/64, B 16/32
+        self.abuf = [[0] * 64, [0] * 64]           # physical registers A and B, head byte first
+        self.len_a, self.len_b = 0, 0              # configured lengths: A and B 16/32/64
         self.src = 0
         self.acc = [0] * 4
         self.res = [0] * 4
@@ -89,17 +99,21 @@ class TinyNPU:
         self.am_valid, self.am_idx, self.am_cnt, self.am_best = False, 0, 0, 0
         self.macs = 0
         self.zero_skip = 0
+        self.sat_flag, self.ovf_flag = 0, 0       # sticky flags (pins uio[2] and uio[3])
 
     # -- datapath primitives ------------------------------------------
     def _mac(self, act):
         for lane in range(4):
-            self.acc[lane] = sext(self.acc[lane] + sext(act, 8) * self.w[lane][0], 20)
+            total = self.acc[lane] + sext(act, 8) * self.w[lane][0]
+            if not -(1 << 19) <= total < (1 << 19):
+                self.ovf_flag = 1
+            self.acc[lane] = sext(total, 20)
             self.w[lane] = self.w[lane][1:] + self.w[lane][:1]
         if not (self.zero_skip and act & 0xFF == 0):   # skipped steps are not counted
             self.macs = (self.macs + 1) & 0xFFFF
 
     def buf_len(self, which):
-        return (16, 32, 64, 64)[self.len_a] if which == 0 else (16, 32)[self.len_b]
+        return (16, 32, 64, 64)[self.len_a if which == 0 else self.len_b]
 
     def _shift(self, which, byte):
         """One step of a buffer ring: everything moves one place, `byte` enters at the tail."""
@@ -122,6 +136,8 @@ class TinyNPU:
     def _requant(self):
         for lane in range(4):
             v = requant(self.acc[lane], self.scale[lane], self.shift, self.relu)
+            if requant_clips(self.acc[lane], self.scale[lane], self.shift, self.relu):
+                self.sat_flag = 1
             self.res[lane] = v
             if (self.mask >> lane) & 1:
                 if not self.am_valid or v > self.am_best:
@@ -140,6 +156,7 @@ class TinyNPU:
                 self.acc = [0] * 4
             if args[0] & 2:
                 self.am_valid, self.am_idx, self.am_cnt = False, 0, 0
+                self.sat_flag, self.ovf_flag = 0, 0
             if args[0] & 4:
                 self.macs = 0
             if args[0] & 8:
@@ -179,6 +196,8 @@ class TinyNPU:
             self.zero_skip = args[0] & 1
             self.len_b = (args[0] >> 1) & 1
             self.len_a = (args[0] >> 2) & 3
+        elif name == "config_b":
+            self.len_b = min(args[0] & 3, 2)
         else:
             raise ValueError(name)
 
@@ -208,14 +227,16 @@ def bist_signature():
 
 
 def mlp_program(net, image, zero_skip=0):
-    """Ops that run the 64-H-10 digits MLP in `net` (H = 16 or 32) on one 64-pixel image.
+    """Ops that run the 64-H-10 digits MLP in `net` (H = 16, 32 or 64) on one 64-pixel image.
 
     The image is sent once and stays in buffer A; the hidden layer collects in buffer B.
     """
     l1, l2 = net["layer1"], net["layer2"]
     hidden = len(l1["bias"])
-    ops = [("config", zero_skip | (2 if hidden == 32 else 0) | (2 << 2)),
-           ("clear", 2 | 8), ("swap",)]                 # source = B, so STREAM fills A
+    ops = [("config", zero_skip | (2 if hidden == 32 else 0) | (2 << 2))]
+    if hidden == 64:
+        ops.append(("config_b", 2))
+    ops += [("clear", 2 | 8), ("swap",)]                 # source = B, so STREAM fills A
     for c in range(4):
         ops.append(("stream", image[16 * c:16 * c + 16], 1))
     ops += [("swap",), ("set_mask", 0)]                  # source = A, results go to B
