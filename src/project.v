@@ -9,6 +9,7 @@
  * - two activation buffers (ping-pong) so layers chain on-chip: buffer A holds
  *   16, 32 or 64 bytes (a whole 8x8 image), buffer B holds 16 or 32 bytes
  * - hardware requantisation: per-lane 8-bit scale, shared shift, round, ReLU, int8 saturation
+ *   (radix-4 multiply and a one-clock barrel shift: 8 clocks per lane)
  * - argmax unit with 7-segment output, performance counters
  * - zero-skipping (idle multipliers on zero activations) and a shift-in mode
  *   that turns the source buffer into a sliding window (FIR / 1-D convolution)
@@ -39,8 +40,8 @@ module tt_um_graffit1_tinynpu (
   localparam B_RUN = 1;       // 16 MAC steps from the source buffer
   localparam B_FLUSH = 2;     // last products enter the accumulators
   localparam B_RQ_LOAD = 3;   // requantise: start a lane
-  localparam B_RQ_MUL = 4;    // 8 shift-add steps: acc * scale
-  localparam B_RQ_SHIFT = 5;  // arithmetic shift right, one bit per clock
+  localparam B_RQ_MUL = 4;    // 4 radix-4 steps: acc * scale
+  localparam B_RQ_SHIFT = 5;  // arithmetic shift right (barrel shifter, one clock)
   localparam B_RQ_ROUND = 6;  // add the rounding bit
   localparam B_RQ_WRITE = 7;  // ReLU, saturate, store, argmax
   localparam B_PUSH = 8;      // push the 4 results into the destination buffer
@@ -125,6 +126,8 @@ module tt_um_graffit1_tinynpu (
   reg [4:0]  cnt;
   reg [1:0]  rq_lane;
   reg [27:0] rq_a;
+  reg [19:0] rq_acc;       // accumulator of the lane being requantised
+  reg [7:0]  rq_scl;       // its scale, shifted out two bits per step
   reg        rq_rbit;
   reg [31:0] res;          // 4 x int8 results
   reg [7:0]  am_best;
@@ -275,12 +278,15 @@ module tt_um_graffit1_tinynpu (
   // ------------------------------------------------------------------
   // Requantisation datapath (shared by the 4 lanes, one after the other)
   // ------------------------------------------------------------------
-  wire        rq_mul   = state[B_RQ_MUL];
-  wire        m_bit    = scale[{rq_lane, cnt[2:0]}];
-  wire [27:0] add_x    = rq_mul ? {rq_a[26:0], 1'b0} : rq_a;
-  wire [27:0] add_y    = (rq_mul && m_bit) ? {{8{acc_sel[19]}}, acc_sel} : 28'd0;
-  wire        add_c    = state[B_RQ_ROUND] && rq_rbit;
-  wire [27:0] add_out  = add_x + add_y + {27'd0, add_c};
+  // Multiply: 4 steps, two scale bits per step, most significant bits first.
+  wire [27:0] acc_x   = {{8{rq_acc[19]}}, rq_acc};
+  wire [27:0] mul_out = {rq_a[25:0], 2'b00} + (rq_scl[7] ? {acc_x[26:0], 1'b0} : 28'd0)
+                                            + (rq_scl[6] ? acc_x : 28'd0);
+  // Shift: the whole arithmetic shift in one clock; the last bit shifted out rounds the result.
+  wire [27:0] shr_out = $signed(rq_a) >>> shift;
+  wire [15:0] shr_x   = {rq_a[14:0], 1'b0};
+  wire        shr_bit = shr_x[shift];           // bit (shift - 1) of rq_a, or 0
+  wire [27:0] rnd_out = rq_a + {27'd0, rq_rbit};
 
   wire       sat_hi = !rq_a[27] && (|rq_a[26:7]);
   wire       sat_lo = rq_a[27] && !(&rq_a[26:7]);
@@ -423,35 +429,29 @@ module tt_um_graffit1_tinynpu (
         end
 
         state[B_RQ_LOAD]: begin
-          rq_a  <= 28'd0;
-          cnt   <= 5'd7;
+          rq_a   <= 28'd0;
+          rq_acc <= acc_sel;
+          rq_scl <= scale[{rq_lane, 3'b000} +: 8];
+          cnt    <= 5'd3;
           state <= S_RQ_MUL;
           if (bist_active) misr <= lfsr_step(misr) ^ acc_sel[15:0] ^ {12'd0, acc_sel[19:16]};
         end
 
         state[B_RQ_MUL]: begin
-          rq_a <= add_out;
-          if (cnt == 5'd0) begin
-            cnt     <= {1'b0, shift};
-            rq_rbit <= 1'b0;
-            state   <= S_RQ_SHIFT;
-          end else begin
-            cnt <= cnt - 5'd1;
-          end
+          rq_a   <= mul_out;
+          rq_scl <= {rq_scl[5:0], 2'b00};
+          cnt    <= cnt - 5'd1;
+          if (cnt == 5'd0) state <= S_RQ_SHIFT;
         end
 
         state[B_RQ_SHIFT]: begin
-          if (cnt == 5'd0) begin
-            state <= S_RQ_ROUND;
-          end else begin
-            rq_a    <= {rq_a[27], rq_a[27:1]};
-            rq_rbit <= rq_a[0];
-            cnt     <= cnt - 5'd1;
-          end
+          rq_a    <= shr_out;
+          rq_rbit <= shr_bit;
+          state   <= S_RQ_ROUND;
         end
 
         state[B_RQ_ROUND]: begin
-          rq_a  <= add_out;
+          rq_a  <= rnd_out;
           state <= S_RQ_WRITE;
         end
 
