@@ -34,18 +34,32 @@ module tt_um_graffit1_tinynpu (
   // ------------------------------------------------------------------
   // Constants
   // ------------------------------------------------------------------
-  localparam [3:0] S_IDLE     = 4'd0,   // waiting for bytes from the host
-                   S_RUN      = 4'd1,   // 16 MAC steps from the source buffer
-                   S_FLUSH    = 4'd2,   // last products enter the accumulators
-                   S_RQ_LOAD  = 4'd3,   // requantise: start a lane
-                   S_RQ_MUL   = 4'd4,   //   8 shift-add steps: acc * scale
-                   S_RQ_SHIFT = 4'd5,   //   arithmetic shift right, one bit per clock
-                   S_RQ_ROUND = 4'd6,   //   add the rounding bit
-                   S_RQ_WRITE = 4'd7,   //   ReLU, saturate, store, argmax
-                   S_PUSH     = 4'd8,   // push the 4 results into the destination buffer
-                   S_B_FILLW  = 4'd9,   // self-test: fill the weights from the LFSR
-                   S_B_FILLA  = 4'd10,  // self-test: fill the activations from the LFSR
-                   S_B_NEXT   = 4'd11;  // self-test: end of a pass
+  // One-hot control state: every decode is a single flip-flop output.
+  localparam B_IDLE = 0;      // waiting for bytes from the host
+  localparam B_RUN = 1;       // 16 MAC steps from the source buffer
+  localparam B_FLUSH = 2;     // last products enter the accumulators
+  localparam B_RQ_LOAD = 3;   // requantise: start a lane
+  localparam B_RQ_MUL = 4;    // 8 shift-add steps: acc * scale
+  localparam B_RQ_SHIFT = 5;  // arithmetic shift right, one bit per clock
+  localparam B_RQ_ROUND = 6;  // add the rounding bit
+  localparam B_RQ_WRITE = 7;  // ReLU, saturate, store, argmax
+  localparam B_PUSH = 8;      // push the 4 results into the destination buffer
+  localparam B_B_FILLW = 9;   // self-test: fill the weights from the LFSR
+  localparam B_B_FILLA = 10;   // self-test: fill the activations from the LFSR
+  localparam B_B_NEXT = 11;    // self-test: end of a pass
+  localparam [11:0]
+    S_IDLE     = 12'd1 << B_IDLE,
+    S_RUN      = 12'd1 << B_RUN,
+    S_FLUSH    = 12'd1 << B_FLUSH,
+    S_RQ_LOAD  = 12'd1 << B_RQ_LOAD,
+    S_RQ_MUL   = 12'd1 << B_RQ_MUL,
+    S_RQ_SHIFT = 12'd1 << B_RQ_SHIFT,
+    S_RQ_ROUND = 12'd1 << B_RQ_ROUND,
+    S_RQ_WRITE = 12'd1 << B_RQ_WRITE,
+    S_PUSH     = 12'd1 << B_PUSH,
+    S_B_FILLW  = 12'd1 << B_B_FILLW,
+    S_B_FILLA  = 12'd1 << B_B_FILLA,
+    S_B_NEXT   = 12'd1 << B_B_NEXT;
 
   localparam [2:0] P_NONE = 3'd0,  // no payload expected
                    P_LW   = 3'd1,  // LOAD_W: 32 bytes
@@ -93,7 +107,7 @@ module tt_um_graffit1_tinynpu (
   // ------------------------------------------------------------------
   // State
   // ------------------------------------------------------------------
-  reg [3:0]  state;
+  reg [11:0] state;
   reg [2:0]  pay_mode;
   reg [5:0]  pay_idx;
   reg [1:0]  st_flags;     // STREAM: [1] accumulate, [0] store in the destination buffer
@@ -140,9 +154,11 @@ module tt_um_graffit1_tinynpu (
   // ------------------------------------------------------------------
   // Byte decoding
   // ------------------------------------------------------------------
-  wire       byte_ok = stb && (state == S_IDLE);
+  wire       byte_ok = stb && state[B_IDLE];
   wire       is_cmd  = byte_ok && rxc;
-  wire       is_pay  = byte_ok && !rxc && (pay_mode != P_NONE);
+  // A payload is only pending while the chip is idle (every command that
+  // starts work clears pay_mode), so the state does not need to be checked.
+  wire       is_pay  = stb && !rxc && (pay_mode != P_NONE);
   wire [3:0] op      = rxd[7:4];
 
   wire cmd_clear = is_cmd && (op == 4'h1);
@@ -153,10 +169,10 @@ module tt_um_graffit1_tinynpu (
 
   wire shift_in  = is_pay && (pay_mode == P_SI);
 
-  wire mac_run = run_q;  // registered copy of (state == S_RUN): it has a large fan-out
+  wire mac_run = run_q;  // registered copy of state[B_RUN]: it has a large fan-out
   wire mac_en  = mac_bus || mac_run;
-  wire b_fillw = (state == S_B_FILLW);
-  wire b_filla = (state == S_B_FILLA);
+  wire b_fillw = state[B_B_FILLW];
+  wire b_filla = state[B_B_FILLA];
   wire acc_clr = (cmd_clear && rxd[0]) || (b_filla && (cnt == 5'd0));
 
   reg [5:0] pay_last;
@@ -175,7 +191,7 @@ module tt_um_graffit1_tinynpu (
   // ------------------------------------------------------------------
   wire [7:0] src_head  = src_sel ? abuf1[7:0] : abuf0[7:0];
   wire [7:0] act       = mac_run ? src_head : rxd;
-  wire       a_push    = push_bus || (state == S_PUSH) || b_filla;
+  wire       a_push    = push_bus || state[B_PUSH] || b_filla;
   wire [7:0] push_byte = push_bus ? rxd : b_filla ? lfsr[7:0] : res[{cnt[1:0], 3'b000} +: 8];
 
   // Each buffer is a ring of bytes: a MAC step rotates it by one byte, a push
@@ -259,11 +275,11 @@ module tt_um_graffit1_tinynpu (
   // ------------------------------------------------------------------
   // Requantisation datapath (shared by the 4 lanes, one after the other)
   // ------------------------------------------------------------------
-  wire        rq_mul   = (state == S_RQ_MUL);
+  wire        rq_mul   = state[B_RQ_MUL];
   wire        m_bit    = scale[{rq_lane, cnt[2:0]}];
   wire [27:0] add_x    = rq_mul ? {rq_a[26:0], 1'b0} : rq_a;
   wire [27:0] add_y    = (rq_mul && m_bit) ? {{8{acc_sel[19]}}, acc_sel} : 28'd0;
-  wire        add_c    = (state == S_RQ_ROUND) && rq_rbit;
+  wire        add_c    = state[B_RQ_ROUND] && rq_rbit;
   wire [27:0] add_out  = add_x + add_y + {27'd0, add_c};
 
   wire       sat_hi = !rq_a[27] && (|rq_a[26:7]);
@@ -276,7 +292,7 @@ module tt_um_graffit1_tinynpu (
     lfsr_step = {1'b0, x[15:1]} ^ (x[0] ? LFSR_POLY : 16'd0);
   endfunction
 
-  wire [3:0] state_ret = bist_active ? S_B_NEXT : S_IDLE;
+  wire [11:0] state_ret = bist_active ? S_B_NEXT : S_IDLE;
 
   // ------------------------------------------------------------------
   // Control
@@ -302,8 +318,8 @@ module tt_um_graffit1_tinynpu (
       bist_fail   <= 1'b0;
       heartbeat   <= 1'b0;
     end else begin
-      case (state)
-        S_IDLE: begin
+      case (1'b1)
+        state[B_IDLE]: begin
           if (is_cmd) begin
             pay_mode <= P_NONE;
             pay_idx  <= 6'd0;
@@ -388,7 +404,7 @@ module tt_um_graffit1_tinynpu (
           end
         end
 
-        S_RUN: begin
+        state[B_RUN]: begin
           cnt <= cnt - 5'd1;
           if (cnt == 5'd0) begin
             state <= S_FLUSH;
@@ -397,7 +413,7 @@ module tt_um_graffit1_tinynpu (
           end
         end
 
-        S_FLUSH: begin  // two clocks: the last step leaves the MAC pipeline
+        state[B_FLUSH]: begin  // two clocks: the last step leaves the MAC pipeline
           cnt     <= cnt - 5'd1;
           rq_lane <= 2'd0;
           if (cnt == 5'd0) begin
@@ -406,14 +422,14 @@ module tt_um_graffit1_tinynpu (
           end
         end
 
-        S_RQ_LOAD: begin
+        state[B_RQ_LOAD]: begin
           rq_a  <= 28'd0;
           cnt   <= 5'd7;
           state <= S_RQ_MUL;
           if (bist_active) misr <= lfsr_step(misr) ^ acc_sel[15:0] ^ {12'd0, acc_sel[19:16]};
         end
 
-        S_RQ_MUL: begin
+        state[B_RQ_MUL]: begin
           rq_a <= add_out;
           if (cnt == 5'd0) begin
             cnt     <= {1'b0, shift};
@@ -424,7 +440,7 @@ module tt_um_graffit1_tinynpu (
           end
         end
 
-        S_RQ_SHIFT: begin
+        state[B_RQ_SHIFT]: begin
           if (cnt == 5'd0) begin
             state <= S_RQ_ROUND;
           end else begin
@@ -434,12 +450,12 @@ module tt_um_graffit1_tinynpu (
           end
         end
 
-        S_RQ_ROUND: begin
+        state[B_RQ_ROUND]: begin
           rq_a  <= add_out;
           state <= S_RQ_WRITE;
         end
 
-        S_RQ_WRITE: begin
+        state[B_RQ_WRITE]: begin
           res[{rq_lane, 3'b000} +: 8] <= sat_v;
           if (mask[rq_lane]) am_cnt <= am_cnt + 4'd1;
           if (am_take) begin
@@ -454,12 +470,12 @@ module tt_um_graffit1_tinynpu (
           else state <= S_RQ_LOAD;
         end
 
-        S_PUSH: begin
+        state[B_PUSH]: begin
           cnt <= cnt + 5'd1;
           if (cnt == 5'd3) state <= state_ret;
         end
 
-        S_B_FILLW: begin
+        state[B_B_FILLW]: begin
           lfsr <= lfsr_step(lfsr);
           cnt  <= cnt - 5'd1;
           if (cnt == 5'd0) begin
@@ -468,7 +484,7 @@ module tt_um_graffit1_tinynpu (
           end
         end
 
-        S_B_FILLA: begin
+        state[B_B_FILLA]: begin
           lfsr <= lfsr_step(lfsr);
           cnt  <= cnt - 5'd1;
           if (cnt == 5'd0) begin
@@ -479,7 +495,7 @@ module tt_um_graffit1_tinynpu (
           end
         end
 
-        S_B_NEXT: begin
+        state[B_B_NEXT]: begin
           pass_cnt <= pass_cnt + 8'd1;
           relu     <= ~relu;
           cnt      <= 5'd15;
@@ -567,7 +583,7 @@ module tt_um_graffit1_tinynpu (
     endcase
   end
 
-  wire busy = (state != S_IDLE);
+  wire busy = !state[B_IDLE];
 
   always @(posedge clk) begin
     case (out_sel)
